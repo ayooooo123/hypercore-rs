@@ -1679,6 +1679,29 @@ impl Actor {
             if self.ranges[i].waiters.is_empty() {
                 let r = self.ranges.swap_remove(i);
                 self.drop_range_wants(core, &r);
+                let start = r.user_start.min(r.start);
+                let end = r.user_end.or(r.end);
+                let orphaned: Vec<u64> = self
+                    .blocks
+                    .iter()
+                    .filter(|&(&idx, b)| {
+                        b.waiters.is_empty()
+                            && idx >= start
+                            && end.is_none_or(|e| idx < e)
+                            && !self.ranges.iter().any(|other| {
+                                let ostart = other.user_start.min(other.start);
+                                let oend = other.user_end.or(other.end);
+                                idx >= ostart && oend.is_none_or(|e| idx < e)
+                            })
+                    })
+                    .map(|(&idx, _)| idx)
+                    .collect();
+                if !orphaned.is_empty() {
+                    for idx in orphaned {
+                        self.gc_block(core, idx, true);
+                    }
+                    self.update_all(core);
+                }
             }
         }
         if let Some(i) = self
@@ -2547,6 +2570,10 @@ impl Actor {
         }
         if let Some(b) = &data.block {
             self.on_have(core, b.index, 1, false);
+            if let Some(p) = self.peer_mut(id) {
+                p.backoffs = 0;
+                p.not_available_backoffs = 0;
+            }
         }
         if let (Some(req), Some(_)) = (req, &data.block) {
             let elapsed = req.timestamp.elapsed().as_secs_f64() * 1000.0;

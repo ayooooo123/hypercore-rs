@@ -12,7 +12,7 @@ use compact_encoding::{Bytes, Codec, decode, encode};
 use hypercore::crypto::{KeyPair, replicate_capability};
 use hypercore::replicator::PROTOCOL;
 use hypercore::storage::Store;
-use hypercore::{Core, CoreOptions, GetOptions};
+use hypercore::{Core, CoreOptions, GetOptions, RequestBag};
 use protomux::{Channel, ChannelOptions, Event, FrameRead, Mux, StreamInfo, memory};
 use tokio::sync::mpsc;
 use tokio::time::timeout;
@@ -661,4 +661,165 @@ async fn a_range_sent_ahead_of_its_sync_still_announces_the_block() {
         .expect("the reader asks for the block the early range announced")
         .unwrap();
     assert_eq!(block.unwrap().as_deref(), Some(&b"1"[..]));
+}
+
+/// A peer that returns scattered NOT_AVAILABLE responses across a long stream must not
+/// accumulate a permanent pause once it delivers verified blocks between misses.
+#[tokio::test]
+async fn verified_block_resets_peer_backoff_counters() {
+    let dirs: Vec<_> = (0..2).map(|_| tempfile::tempdir().unwrap()).collect();
+    let wstore = Store::open(dirs[0].path()).unwrap();
+    let rstore = Store::open(dirs[1].path()).unwrap();
+    let w = writer(&wstore, 61);
+    let data: Vec<Vec<u8>> = (0..4u8).map(|i| vec![i; 16]).collect();
+    let slices: Vec<&[u8]> = data.iter().map(Vec::as_slice).collect();
+    w.append(&slices).await.unwrap();
+    let r = reader(&rstore, w.key());
+    let _session = r.session(true);
+
+    let ((ar, aw), (br, bw)) = memory::duplex(64);
+    let (r_mux, r_remote) = (Mux::new(ar, aw, info(false)), Mux::new(br, bw, info(true)));
+    let ((ar, aw), (br, bw)) = memory::duplex(64);
+    let (w_mux, w_remote) = (Mux::new(ar, aw, info(false)), Mux::new(br, bw, info(true)));
+    r.replicate(&r_mux);
+    w.replicate(&w_mux);
+    let mut to_r = open(&r_remote, &r).await;
+    let mut to_w = open(&w_remote, &w).await;
+
+    // Intercept block 0 (20x NOT_AVAILABLE -> then forward), then block 1 (20x NOT_AVAILABLE ->
+    // then forward). Total = 40 > MAX_BACKOFFS (32), so without counter reset the peer pauses
+    // permanently on block 1.
+    tokio::spawn(async move {
+        let mut misses_0 = 0usize;
+        let mut misses_1 = 0usize;
+        loop {
+            let (from_r, event) = tokio::select! {
+                e = to_r.recv() => (true, e),
+                e = to_w.recv() => (false, e),
+            };
+            let m = match event {
+                Some(Event::Message(m)) => m,
+                Some(Event::Opened { .. }) => continue,
+                Some(Event::Closed { .. }) | None => break,
+            };
+            if from_r {
+                if m.kind == REQUEST
+                    && let Ok(req) = decode::<Request>(m.data.clone())
+                    && let Some(b) = req.block.as_ref()
+                {
+                    if b.index == 0 && misses_0 < 20 {
+                        misses_0 += 1;
+                        to_r.send(
+                            NO_DATA,
+                            &NoData {
+                                request: req.id,
+                                reason: 1, // NOT_AVAILABLE
+                            },
+                        );
+                        continue;
+                    }
+                    if b.index == 1 && misses_1 < 20 {
+                        misses_1 += 1;
+                        to_r.send(
+                            NO_DATA,
+                            &NoData {
+                                request: req.id,
+                                reason: 1, // NOT_AVAILABLE
+                            },
+                        );
+                        continue;
+                    }
+                }
+                to_w.send_raw(m.kind, &m.data);
+            } else {
+                to_r.send_raw(m.kind, &m.data);
+            }
+        }
+    });
+
+    let b0 = timeout(T, r.get(0, GetOptions::default()))
+        .await
+        .expect("block 0 must succeed after 20 transient misses")
+        .unwrap();
+    assert_eq!(b0.as_deref(), Some(&data[0][..]));
+
+    let b1 = timeout(T, r.get(1, GetOptions::default()))
+        .await
+        .expect("block 1 must succeed after 20 more misses because block 0 reset backoff counters")
+        .unwrap();
+    assert_eq!(b1.as_deref(), Some(&data[1][..]));
+}
+
+/// Cancelling a prefetch range via RequestBag::destroy must cancel its orphaned in-flight
+/// block requests so inflight slots do not leak on seeks or stream teardown.
+#[tokio::test]
+async fn cancelling_range_cancels_orphaned_prefetch_blocks() {
+    let dirs: Vec<_> = (0..2).map(|_| tempfile::tempdir().unwrap()).collect();
+    let wstore = Store::open(dirs[0].path()).unwrap();
+    let rstore = Store::open(dirs[1].path()).unwrap();
+    let w = writer(&wstore, 62);
+    let data: Vec<Vec<u8>> = (0..16u8).map(|i| vec![i; 16]).collect();
+    let slices: Vec<&[u8]> = data.iter().map(Vec::as_slice).collect();
+    w.append(&slices).await.unwrap();
+    let r = reader(&rstore, w.key());
+    let _session = r.session(true);
+
+    let ((ar, aw), (br, bw)) = memory::duplex(64);
+    let (r_mux, r_remote) = (Mux::new(ar, aw, info(false)), Mux::new(br, bw, info(true)));
+    let ((ar, aw), (br, bw)) = memory::duplex(64);
+    let (w_mux, w_remote) = (Mux::new(ar, aw, info(false)), Mux::new(br, bw, info(true)));
+    r.replicate(&r_mux);
+    w.replicate(&w_mux);
+    let mut to_r = open(&r_remote, &r).await;
+    let mut to_w = open(&w_remote, &w).await;
+    let cancels = Arc::new(AtomicUsize::new(0));
+    let cancels_rx = Arc::clone(&cancels);
+
+    // Forward sync/range/upgrade messages, but hold all block REQUESTs so they stay in-flight.
+    tokio::spawn(async move {
+        loop {
+            let (from_r, event) = tokio::select! {
+                e = to_r.recv() => (true, e),
+                e = to_w.recv() => (false, e),
+            };
+            let m = match event {
+                Some(Event::Message(m)) => m,
+                Some(Event::Opened { .. }) => continue,
+                Some(Event::Closed { .. }) | None => break,
+            };
+            if from_r {
+                if m.kind == CANCEL {
+                    cancels_rx.fetch_add(1, Ordering::SeqCst);
+                }
+                if m.kind == REQUEST
+                    && let Ok(req) = decode::<Request>(m.data.clone())
+                    && req.block.is_some()
+                {
+                    // Drop block requests to simulate stalled peer holding them in-flight.
+                    continue;
+                }
+                to_w.send_raw(m.kind, &m.data);
+            } else {
+                to_r.send_raw(m.kind, &m.data);
+            }
+        }
+    });
+
+    // Wait for initial sync so reader knows remote length = 16.
+    let bag = RequestBag::new();
+    let range = tokio::spawn({
+        let r = r.clone();
+        let bag = bag.clone();
+        async move { r.download_with_bag(0, Some(8), true, bag).await }
+    });
+    eventually(|| async { r.inflight_requests().await > 0 }).await;
+
+    bag.destroy("seek cancelled");
+    let _ = timeout(T, range).await;
+
+    eventually(|| async { r.inflight_requests().await == 0 }).await;
+    assert!(
+        cancels.load(Ordering::SeqCst) > 0,
+        "cancelling range must emit MSG_CANCEL for orphaned prefetch blocks"
+    );
 }
