@@ -33,12 +33,12 @@ use rand::Rng;
 use rand::seq::SliceRandom;
 use tokio::sync::{mpsc, oneshot};
 
-use crate::core::{Core, CoreError, Inner};
+use crate::core::{Core, CoreError, CoreEvent, Inner};
 use crate::crypto;
 use crate::flat_tree;
 use crate::merkle::{self, Batch, ProofRequest};
 use crate::remote_bitfield::RemoteBitfield;
-use crate::wants::{LocalWants, RemoteWants, WANT_BATCH, WantUpdate};
+use crate::wants::{LocalWants, RemoteWants, WantUpdate, current_want_batch};
 
 pub const PROTOCOL: &str = "hypercore/alpha";
 
@@ -584,6 +584,7 @@ struct RangeReq {
     linear: bool,
     user_start: u64,
     user_end: Option<u64>,
+    batch_size: u64,
     batches: Vec<u64>,
     waiters: Vec<(WaiterId, BoolReply)>,
 }
@@ -1633,6 +1634,7 @@ impl Actor {
             linear,
             user_start: start,
             user_end: end,
+            batch_size: current_want_batch(),
             batches: vec![],
             waiters: vec![(waiter, reply)],
         };
@@ -2174,7 +2176,24 @@ impl Actor {
         {
             // Not in JS: a peer parks at most one inflight window of requests.
             p.invalid_requests += 1;
-            if p.invalid_requests >= MAX_INVALID_REQUESTS {
+            let count = p.invalid_requests;
+            let from = p.remote_public_key;
+            let destroyed = count >= MAX_INVALID_REQUESTS;
+            core.emit(CoreEvent::InvalidRequest {
+                from,
+                count,
+                message: if destroyed {
+                    format!(
+                        "peer exceeded max parked requests ({MAX_REMOTE_REQUESTS}); destroying mux after {count} invalid requests"
+                    )
+                } else {
+                    format!(
+                        "peer exceeded max parked requests ({MAX_REMOTE_REQUESTS}) for request {}",
+                        m.id
+                    )
+                },
+            });
+            if destroyed {
                 p.mux.destroy();
                 return;
             }
@@ -2301,9 +2320,23 @@ impl Actor {
         p.remote_requests.remove(&m.id);
         let request = m.id;
         match proof {
-            Err(_) => {
+            Err(err) => {
                 p.invalid_requests += 1;
-                if p.invalid_requests >= MAX_INVALID_REQUESTS {
+                let count = p.invalid_requests;
+                let from = p.remote_public_key;
+                let destroyed = count >= MAX_INVALID_REQUESTS;
+                core.emit(CoreEvent::InvalidRequest {
+                    from,
+                    count,
+                    message: if destroyed {
+                        format!(
+                            "invalid proof request {request}: {err}; destroying mux after {count} invalid requests"
+                        )
+                    } else {
+                        format!("invalid proof request {request}: {err}")
+                    },
+                });
+                if destroyed {
                     p.mux.destroy();
                     return;
                 }
@@ -2479,6 +2512,11 @@ impl Actor {
             Ok(None) => self.on_no_data_inner(core, id, rid, req.as_ref(), 0),
             Err(e) => {
                 self.unmark_block_request(core, req.as_ref(), &data);
+                let from = self.peer(id).and_then(|p| p.remote_public_key);
+                core.emit(CoreEvent::VerificationError {
+                    from,
+                    message: e.to_string(),
+                });
                 // JS `WRITE_FAILED`: a local storage fault is not the peer's; stop pulling.
                 if matches!(e, CoreError::Storage(_)) {
                     if let Some(p) = self.peer_mut(id) {
@@ -3436,10 +3474,11 @@ impl Actor {
     fn populate_range_batches(&mut self, core: &Core, ri: usize) {
         let st = core.state();
         let r = &mut self.ranges[ri];
+        let batch_size = r.batch_size;
         let mut dropped = vec![];
         r.batches.retain(|&b| {
-            let min_start = b * WANT_BATCH;
-            let max_end = min_start + WANT_BATCH;
+            let min_start = b * batch_size;
+            let max_end = min_start + batch_size;
             let start = r.start.max(min_start);
             let end = r.end.unwrap_or(max_end).min(max_end);
             let keep = start < end && st.bitfield.has_unset(start, end - start);
@@ -3456,7 +3495,7 @@ impl Actor {
                     .find_last(false, end - 1)
                     .filter(|&n| n >= r.start)
             {
-                let b = next / WANT_BATCH;
+                let b = next / batch_size;
                 if !r.batches.contains(&b) {
                     r.batches.push(b);
                 }
@@ -3495,10 +3534,10 @@ impl Actor {
         if end <= r.start || fork != p.remote_fork {
             return false;
         }
-        let (rstart, linear, rid) = (r.start, r.linear, r.id);
+        let (rstart, linear, rid, batch_size) = (r.start, r.linear, r.id, r.batch_size);
         for b in r.batches.clone() {
-            let batch_start = (b * WANT_BATCH).max(rstart);
-            let batch_end = ((b + 1) * WANT_BATCH).min(end);
+            let batch_start = (b * batch_size).max(rstart);
+            let batch_end = ((b + 1) * batch_size).min(end);
             if batch_end <= batch_start {
                 self.maybe_want(id, batch_start, Handle::RangeBatch(rid, b));
                 continue;
@@ -3787,16 +3826,17 @@ fn add_range_batch(
     mut offset: u64,
     end: u64,
 ) -> bool {
+    let batch_size = r.batch_size;
     while offset < end {
         let Some(next) = bitfield.find_first(false, offset).filter(|&n| n < end) else {
             return false;
         };
-        let b = next / WANT_BATCH;
+        let b = next / batch_size;
         if !r.batches.contains(&b) {
             r.batches.push(b);
             return true;
         }
-        offset = (b + 1) * WANT_BATCH;
+        offset = (b + 1) * batch_size;
     }
     false
 }
@@ -3889,6 +3929,7 @@ fn is_plain_block(d: &Data, fork: u64) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::wants::WANT_BATCH;
 
     const WAIT: Duration = Duration::from_secs(5);
 
@@ -4373,5 +4414,56 @@ mod tests {
         drop(request);
         a.destroy();
         b.destroy();
+    }
+
+    #[tokio::test]
+    async fn anomaly_events_emit_invalid_request_and_verification_error() {
+        let (_dir, core) = writer_core(38, &[b"block"]).await;
+        let mut events = core.events();
+        let (mut actor, _rx) = test_actor(&core);
+        let peer_key = [0x42; 32];
+        let (id, a, _remote) = add_peer(&mut actor, &core, peer_key);
+
+        // Overflow parked requests past MAX_REMOTE_REQUESTS to trigger InvalidRequest.
+        for rid in 1..=513 {
+            actor.handle(&core, block_request(id, rid, 0)).await;
+        }
+        let mut saw_invalid = false;
+        while let Ok(ev) = events.try_recv() {
+            if let CoreEvent::InvalidRequest {
+                from,
+                count,
+                message,
+            } = ev
+            {
+                assert_eq!(from, Some(peer_key));
+                assert_eq!(count, 1);
+                assert!(!message.is_empty());
+                saw_invalid = true;
+            }
+        }
+        assert!(saw_invalid, "expected CoreEvent::InvalidRequest");
+
+        // Trigger a verification failure through after_verify.
+        actor.after_verify(
+            &core,
+            id,
+            None,
+            None,
+            Data::default(),
+            Err(CoreError::Merkle(merkle::MerkleError::InvalidProof(
+                "bad proof".into(),
+            ))),
+        );
+        let mut saw_verify_err = false;
+        while let Ok(ev) = events.try_recv() {
+            if let CoreEvent::VerificationError { from, message } = ev {
+                assert_eq!(from, Some(peer_key));
+                assert!(message.contains("bad proof"));
+                saw_verify_err = true;
+            }
+        }
+        assert!(saw_verify_err, "expected CoreEvent::VerificationError");
+        a.destroy();
     }
 }
