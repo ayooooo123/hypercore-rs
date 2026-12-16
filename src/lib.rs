@@ -18,5 +18,5 @@ pub use core::{
     AppendOptions, Core, CoreError, CoreEvent, CoreOptions, GetOptions, GroupUpdate, Head,
     RequestBag, Session,
 };
-pub use replicator::FindingPeers;
+pub use replicator::{FindingPeers, PeerStats};
 pub use wants::{SMALL_WANT_BATCH, WANT_BATCH, enable_small_wants, small_wants_enabled};

@@ -201,7 +201,34 @@ pub struct Replicator {
     dk: [u8; 32],
     finding: Arc<std::sync::atomic::AtomicUsize>,
     shared: Arc<Shared>,
+    board: PeerBoard,
 }
+
+/// One replicating peer of a core as a reader outside the actor sees it (JS `core.peers[i]`:
+/// `remotePublicKey`, `inflight`, `dataProcessing`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PeerStats {
+    /// The transport's remote public key, when the transport identifies the remote.
+    pub remote_public_key: Option<[u8; 32]>,
+    /// Requests sent to this peer for this core and not answered yet (JS `peer.inflight`).
+    pub inflight: usize,
+    /// Data messages this peer sent that are not verified and stored yet, seek proofs
+    /// included (JS `peer.dataProcessing`). Hypercore counts a request done when its data
+    /// arrives, so a slow disk shows here, not in `inflight`.
+    pub data_processing: usize,
+}
+
+/// The live counters behind one [`PeerStats`]. The actor and the channel reader update them;
+/// readers never wait on the actor, which may be busy verifying the very data they count.
+#[derive(Default)]
+struct PeerCounters {
+    remote_public_key: Option<[u8; 32]>,
+    inflight: std::sync::atomic::AtomicUsize,
+    processing: std::sync::atomic::AtomicUsize,
+    closed: std::sync::atomic::AtomicBool,
+}
+
+type PeerBoard = Arc<Mutex<Vec<Arc<PeerCounters>>>>;
 
 struct Shared {
     core: Weak<Inner>,
@@ -281,11 +308,13 @@ impl Replicator {
             tx.clone(),
             Arc::clone(&finding),
         );
+        let board = actor.board.clone();
         tokio::spawn(actor.run(rx, core.inner.store.closed()));
         Self {
             tx,
             dk: *core.discovery_key(),
             finding,
+            board,
             shared: Arc::new(Shared {
                 core: Arc::downgrade(&core.inner),
                 attaching: Mutex::new(()),
@@ -416,6 +445,22 @@ impl Replicator {
         let (reply, rx) = oneshot::channel();
         self.send(Cmd::Pending(reply));
         rx.await.unwrap_or(0)
+    }
+
+    /// The peers replicating this core now, with their requests in flight and data in
+    /// processing. Reads shared counters, so it answers while the actor is busy.
+    pub(crate) fn peer_stats(&self) -> Vec<PeerStats> {
+        use std::sync::atomic::Ordering::{Acquire, Relaxed};
+        let mut board = self.board.lock().unwrap_or_else(|e| e.into_inner());
+        board.retain(|peer| !peer.closed.load(Acquire));
+        board
+            .iter()
+            .map(|peer| PeerStats {
+                remote_public_key: peer.remote_public_key,
+                inflight: peer.inflight.load(Relaxed),
+                data_processing: peer.processing.load(Relaxed),
+            })
+            .collect()
     }
 
     pub(crate) async fn inflight_requests(&self) -> usize {
@@ -603,6 +648,8 @@ struct RoundtripQueue {
 struct Peer {
     tx: ChannelSender,
     mux: Mux,
+    /// Mirrors `inflight` and counts data in processing for readers outside the actor.
+    stats: Arc<PeerCounters>,
     /// The transport's remote public key, reported with every block it serves.
     remote_public_key: Option<[u8; 32]>,
     remote_supports_seeks: bool,
@@ -650,6 +697,14 @@ struct Peer {
 }
 
 impl Peer {
+    /// Sets `inflight` and its mirror for [`Replicator::peer_stats`].
+    fn set_inflight(&mut self, inflight: usize) {
+        self.inflight = inflight;
+        self.stats
+            .inflight
+            .store(inflight, std::sync::atomic::Ordering::Relaxed);
+    }
+
     fn is_active(&self, frozen: bool) -> bool {
         !(self.paused || self.removed || frozen)
     }
@@ -748,6 +803,8 @@ struct Actor {
     last_reopen: Option<std::time::Instant>,
     applying_reorg: bool,
     destroyed: bool,
+    /// Every live peer's counters, for [`Replicator::peer_stats`].
+    board: PeerBoard,
 }
 
 /// Minimum interval between re-probing attached peers whose channel closed while
@@ -813,6 +870,7 @@ impl Actor {
             active: false,
             had_peers: false,
             linger: 0,
+            board: PeerBoard::default(),
             not_downloading_slack: Duration::from_millis(
                 rand::thread_rng().gen_range(20_000..40_000),
             ),
@@ -880,7 +938,12 @@ impl Actor {
                             Err(_) => break,
                         }
                     }
+                    let done = batch.len();
+                    let stats = self.peer(peer).map(|p| p.stats.clone());
                     self.on_data_batch(&core, batch).await;
+                    if let Some(stats) = stats {
+                        data_done(&stats, done);
+                    }
                     continue;
                 }
                 other => other,
@@ -894,6 +957,9 @@ impl Actor {
             if p.answering {
                 p.mux.uncork();
             }
+            p.stats
+                .closed
+                .store(true, std::sync::atomic::Ordering::Release);
             p.tx.close();
         }
         for mux in &self.attached {
@@ -923,7 +989,14 @@ impl Actor {
                 drop(req);
             }
             Cmd::Opened { peer, handshake } => self.on_open(core, peer, handshake),
-            Cmd::Wire { peer, msg } => self.on_wire(core, peer, msg).await,
+            Cmd::Wire { peer, msg } => {
+                let data = matches!(msg, Wire::Data(_));
+                let stats = data.then(|| self.peer(peer).map(|p| p.stats.clone())).flatten();
+                self.on_wire(core, peer, msg).await;
+                if let Some(stats) = stats {
+                    data_done(&stats, 1);
+                }
+            }
             Cmd::Closed { peer, remote } => self.on_close(core, peer, remote),
             Cmd::Drained { peer } => {
                 if let Some(p) = self.peer_mut(peer) {
@@ -1099,9 +1172,18 @@ impl Actor {
                 self.peers.push(None);
                 self.peers.len() - 1
             });
+        let stats = Arc::new(PeerCounters {
+            remote_public_key: info.remote_public_key,
+            ..PeerCounters::default()
+        });
+        self.board
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(stats.clone());
         self.peers[id] = Some(Peer {
             tx: channel.sender(),
             mux: mux.clone(),
+            stats: stats.clone(),
             remote_public_key: info.remote_public_key,
             remote_supports_seeks: false,
             inflight: 0,
@@ -1145,7 +1227,7 @@ impl Actor {
             invalid_requests: 0,
         });
         self.if_available += 1;
-        tokio::spawn(forward(channel, id, self.tx.clone()));
+        tokio::spawn(forward(channel, id, self.tx.clone(), stats));
         true
     }
 
@@ -1195,6 +1277,9 @@ impl Actor {
 
     fn on_close(&mut self, core: &Core, id: PeerId, remote: bool) {
         let Some(p) = self.peer_mut(id) else { return };
+        p.stats
+            .closed
+            .store(true, std::sync::atomic::Ordering::Release);
         let reopen = remote && p.remote_opened && !p.remote_downloading && p.remote_uploading;
         let mux = p.mux.clone();
         let opened = p.remote_opened;
@@ -1825,7 +1910,7 @@ impl Actor {
         let block = req.block.map(|b| b.index);
         let upgrade = req.upgrade.is_some();
         if let Some(p) = self.peer_mut(peer) {
-            p.inflight = p.inflight.saturating_sub(1);
+            p.set_inflight(p.inflight.saturating_sub(1));
         }
         self.request_done(core, rid, false);
         if let Some(i) = block {
@@ -1855,7 +1940,7 @@ impl Actor {
         req.cancelled = true;
         let peer = req.peer;
         if let Some(p) = self.peer_mut(peer) {
-            p.inflight = p.inflight.saturating_sub(1);
+            p.set_inflight(p.inflight.saturating_sub(1));
         }
         let req = self.request_done(core, rid, true)?;
         if let Some(q) = self.peer_mut(peer).and_then(|p| p.roundtrip_queue.as_mut()) {
@@ -3171,7 +3256,7 @@ impl Actor {
         }
         let wire = self.inflight.get(rid).expect("added").wire(rid);
         if let Some(p) = self.peer_mut(peer) {
-            p.inflight += 1;
+            p.set_inflight(p.inflight + 1);
             p.send(MSG_REQUEST, &wire);
         }
         Some(rid)
@@ -3868,13 +3953,35 @@ fn clamp_range(core: &Core, r: &mut RangeReq) {
     }
 }
 
-/// Reads one channel and feeds decoded messages to the actor.
-async fn forward(mut channel: protomux::Channel, peer: PeerId, tx: mpsc::UnboundedSender<Cmd>) {
+/// `peer.dataProcessing--` for `n` data messages the actor handled.
+fn data_done(stats: &PeerCounters, n: usize) {
+    let _ = stats.processing.fetch_update(
+        std::sync::atomic::Ordering::AcqRel,
+        std::sync::atomic::Ordering::Acquire,
+        |count| Some(count.saturating_sub(n)),
+    );
+}
+
+/// Reads one channel and feeds decoded messages to the actor. A data message counts as in
+/// processing from here until the actor has verified and stored it (JS `dataProcessing`).
+async fn forward(
+    mut channel: protomux::Channel,
+    peer: PeerId,
+    tx: mpsc::UnboundedSender<Cmd>,
+    stats: Arc<PeerCounters>,
+) {
     while let Some(ev) = channel.recv().await {
         let cmd = match ev {
             Event::Opened { handshake } => Cmd::Opened { peer, handshake },
             Event::Message(m) => match decode_wire(m.kind, m.data.clone()) {
-                Ok(Some(msg)) => Cmd::Wire { peer, msg },
+                Ok(Some(msg)) => {
+                    if matches!(msg, Wire::Data(_)) {
+                        stats
+                            .processing
+                            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                    }
+                    Cmd::Wire { peer, msg }
+                }
                 Ok(None) => continue,
                 Err(_) => {
                     channel.mux().destroy();
