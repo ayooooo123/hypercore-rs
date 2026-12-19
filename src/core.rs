@@ -65,6 +65,28 @@ impl fmt::Display for CoreError {
     }
 }
 
+impl CoreError {
+    /// Whether this error originated from local storage I/O or closure rather than invalid
+    /// data or requests from a remote peer.
+    pub(crate) fn is_local_storage_error(&self) -> bool {
+        matches!(
+            self,
+            Self::Storage(_) | Self::Merkle(MerkleError::Storage(_)) | Self::Closed
+        )
+    }
+
+    /// Whether a proof-generation failure reflects local unavailability (e.g. a concurrent
+    /// `clear()` removing a block/node, or a local storage error) rather than a malformed
+    /// peer request.
+    pub(crate) fn is_locally_unavailable_for_proof(&self) -> bool {
+        self.is_local_storage_error()
+            || matches!(
+                self,
+                Self::NotFound | Self::Merkle(MerkleError::MissingNode(_))
+            )
+    }
+}
+
 impl std::error::Error for CoreError {}
 
 impl From<StorageError> for CoreError {

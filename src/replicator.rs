@@ -2433,6 +2433,10 @@ impl Actor {
         }
         p.remote_requests.remove(&m.id);
         let request = m.id;
+        let proof = match proof {
+            Err(err) if err.is_locally_unavailable_for_proof() => Ok(None),
+            other => other,
+        };
         match proof {
             Err(err) => {
                 p.invalid_requests += 1;
@@ -2591,7 +2595,7 @@ impl Actor {
         if reorg {
             if let Err(e) = self.on_reorg_data(core, id, rid, &data).await {
                 self.unmark_block_request(core, req.as_ref(), &data);
-                if !matches!(e, CoreError::Storage(_)) {
+                if !e.is_local_storage_error() {
                     let from = self.peer(id).and_then(|p| p.remote_public_key);
                     core.emit(CoreEvent::VerificationError {
                         from,
@@ -2634,7 +2638,7 @@ impl Actor {
             Err(e) => {
                 self.unmark_block_request(core, req.as_ref(), &data);
                 // JS `WRITE_FAILED`: a local storage fault is not the peer's; stop pulling.
-                if matches!(e, CoreError::Storage(_)) {
+                if e.is_local_storage_error() {
                     if let Some(p) = self.peer_mut(id) {
                         p.paused = true;
                     }
@@ -5261,6 +5265,99 @@ mod tests {
             saw_verify_err,
             "invalid fork proof must emit CoreEvent::VerificationError"
         );
+        a.destroy();
+    }
+
+    #[tokio::test]
+    async fn local_tree_read_storage_error_does_not_emit_verification_error() {
+        let (_dir, core) = writer_core(46, &[b"block"]).await;
+        let mut events = core.events();
+        let (mut actor, _rx) = test_actor(&core);
+        let peer_key = [0x93; 32];
+        let (id, a, _remote) = add_peer(&mut actor, &core, peer_key);
+
+        actor.after_verify(
+            &core,
+            id,
+            None,
+            None,
+            Data::default(),
+            Err(CoreError::Merkle(merkle::MerkleError::Storage(
+                "rocksdb read io error".into(),
+            ))),
+        );
+
+        assert!(
+            actor.peer(id).unwrap().paused,
+            "peer must pause on local tree-read storage failure"
+        );
+        while let Ok(ev) = events.try_recv() {
+            assert!(
+                !matches!(ev, CoreEvent::VerificationError { .. }),
+                "local tree-read storage error must not emit VerificationError, got: {ev:?}"
+            );
+        }
+        a.destroy();
+    }
+
+    #[tokio::test]
+    async fn concurrent_clear_during_proof_generation_does_not_emit_invalid_request() {
+        let (_dir, core) = writer_core(47, &[b"block0", b"block1"]).await;
+        let mut events = core.events();
+        let (mut actor, _rx) = test_actor(&core);
+        let peer_key = [0x94; 32];
+        let (id, a, mut remote) = add_peer(&mut actor, &core, peer_key);
+
+        // Simulate a peer requesting block 0 after availability passed, then a concurrent local
+        // clear(0, 1) removes the block (and/or its tree node) before proof_for() finishes.
+        let req = Request {
+            id: 7,
+            fork: core.fork(),
+            block: Some(RequestBlock { index: 0, nodes: 0 }),
+            ..Default::default()
+        };
+        let seq = actor.next_id();
+        actor
+            .peer_mut(id)
+            .unwrap()
+            .remote_requests
+            .insert(req.id, (seq, req.clone()));
+
+        core.clear(0, 1).await.unwrap();
+        let proof_result = core.proof_for(
+            &ProofRequest {
+                block: req.block,
+                hash: req.hash,
+                seek: req.seek,
+                upgrade: req.upgrade,
+            },
+            req.manifest,
+        );
+        assert!(
+            proof_result.is_err(),
+            "cleared block must fail proof_for with NotFound or MissingNode"
+        );
+
+        actor.answer_request(&core, id, seq, &req, proof_result.map(Some));
+
+        assert_eq!(
+            actor.peer(id).unwrap().invalid_requests,
+            0,
+            "local clear during proof generation must not penalize innocent peer"
+        );
+        while let Ok(ev) = events.try_recv() {
+            assert!(
+                !matches!(ev, CoreEvent::InvalidRequest { .. }),
+                "local clear during proof generation must not emit InvalidRequest, got: {ev:?}"
+            );
+        }
+
+        // Peer must receive NoData with NOT_AVAILABLE, not INVALID_REQUEST.
+        let raw = next_message(&mut remote, MSG_NO_DATA).await;
+        let nd: NoData = decode(raw).unwrap();
+        assert_eq!(nd.request, req.id);
+        assert_eq!(nd.reason, NOT_AVAILABLE);
+
         a.destroy();
     }
 }
