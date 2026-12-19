@@ -218,6 +218,17 @@ pub enum CoreEvent {
     },
     PeerAdd,
     PeerRemove,
+    /// Proof or block verification failed for a peer response.
+    VerificationError {
+        from: Option<[u8; 32]>,
+        message: String,
+    },
+    /// A remote peer sent an invalid request (overflowed parked request window or failed proof).
+    InvalidRequest {
+        from: Option<[u8; 32]>,
+        count: u64,
+        message: String,
+    },
     Close,
 }
 
@@ -847,7 +858,7 @@ impl Core {
             .subscribe()
     }
 
-    fn emit(&self, event: CoreEvent) {
+    pub(crate) fn emit(&self, event: CoreEvent) {
         if let Some(events) = self.inner.events.get() {
             let _ = events.send(event);
         }
@@ -1399,6 +1410,16 @@ impl Core {
     /// Block gets, seeks and download ranges still waiting on peers.
     pub async fn pending_requests(&self) -> usize {
         self.replicator().pending_requests().await
+    }
+
+    /// Each replicating peer with its requests in flight and data in processing (JS
+    /// `core.peers`: `inflight`, `dataProcessing`). Never waits on the replicator.
+    pub fn peer_stats(&self) -> Vec<crate::replicator::PeerStats> {
+        self.inner
+            .replicator
+            .get()
+            .map(|replicator| replicator.peer_stats())
+            .unwrap_or_default()
     }
 
     /// Wire requests outstanding across this core's peers (JS `sum(peer.inflight)`).

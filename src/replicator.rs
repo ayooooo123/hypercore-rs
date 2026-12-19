@@ -16,7 +16,7 @@
 //! `CoreEvent::Download` reaches subscribers through the core's bounded event channel: a
 //! subscriber more than 256 events behind loses events (JS emits each one synchronously).
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, Weak};
@@ -33,12 +33,12 @@ use rand::Rng;
 use rand::seq::SliceRandom;
 use tokio::sync::{mpsc, oneshot};
 
-use crate::core::{Core, CoreError, Inner};
+use crate::core::{Core, CoreError, CoreEvent, Inner};
 use crate::crypto;
 use crate::flat_tree;
 use crate::merkle::{self, Batch, ProofRequest};
 use crate::remote_bitfield::RemoteBitfield;
-use crate::wants::{LocalWants, RemoteWants, WANT_BATCH, WantUpdate};
+use crate::wants::{LocalWants, RemoteWants, WantUpdate, current_want_batch};
 
 pub const PROTOCOL: &str = "hypercore/alpha";
 
@@ -201,7 +201,61 @@ pub struct Replicator {
     dk: [u8; 32],
     finding: Arc<std::sync::atomic::AtomicUsize>,
     shared: Arc<Shared>,
+    board: PeerBoard,
 }
+
+/// One replicating peer of a core as a reader outside the actor sees it (JS `core.peers[i]`:
+/// `remotePublicKey`, `inflight`, `dataProcessing`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PeerStats {
+    /// The transport's remote public key, when the transport identifies the remote.
+    pub remote_public_key: Option<[u8; 32]>,
+    /// Requests sent to this peer for this core and not answered yet (JS `peer.inflight`).
+    pub inflight: usize,
+    /// Data messages this peer sent that are not verified and stored yet, seek proofs
+    /// included (JS `peer.dataProcessing`). Hypercore counts a request done when its data
+    /// arrives, so a slow disk shows here, not in `inflight`.
+    pub data_processing: usize,
+}
+
+/// The live counters behind one [`PeerStats`]. The actor and the channel reader update them;
+/// readers never wait on the actor, which may be busy verifying the very data they count.
+///
+/// `unanswered` holds the exact set of request IDs sent to this peer that have neither been
+/// answered on the wire nor cancelled by the actor. Both [`forward`] (on reply receipt) and
+/// the actor (on cancel/roundtrip) remove `rid` idempotently, so a late reply for an already
+/// cancelled request is a no-op and never hides another genuinely unanswered request.
+#[derive(Default)]
+struct PeerCounters {
+    remote_public_key: Option<[u8; 32]>,
+    unanswered: Mutex<HashSet<ReqId>>,
+    processing: std::sync::atomic::AtomicUsize,
+}
+
+impl PeerCounters {
+    fn mark_sent(&self, rid: ReqId) {
+        self.unanswered
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(rid);
+    }
+
+    fn mark_resolved(&self, rid: ReqId) {
+        self.unanswered
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&rid);
+    }
+
+    fn inflight(&self) -> usize {
+        self.unanswered
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .len()
+    }
+}
+
+type PeerBoard = Arc<Mutex<HashMap<PeerId, Arc<PeerCounters>>>>;
 
 struct Shared {
     core: Weak<Inner>,
@@ -281,11 +335,13 @@ impl Replicator {
             tx.clone(),
             Arc::clone(&finding),
         );
+        let board = actor.board.clone();
         tokio::spawn(actor.run(rx, core.inner.store.closed()));
         Self {
             tx,
             dk: *core.discovery_key(),
             finding,
+            board,
             shared: Arc::new(Shared {
                 core: Arc::downgrade(&core.inner),
                 attaching: Mutex::new(()),
@@ -416,6 +472,21 @@ impl Replicator {
         let (reply, rx) = oneshot::channel();
         self.send(Cmd::Pending(reply));
         rx.await.unwrap_or(0)
+    }
+
+    /// The peers replicating this core now, with their requests in flight and data in
+    /// processing. Reads shared counters, so it answers while the actor is busy.
+    pub(crate) fn peer_stats(&self) -> Vec<PeerStats> {
+        use std::sync::atomic::Ordering::Acquire;
+        let board = self.board.lock().unwrap_or_else(|e| e.into_inner());
+        board
+            .values()
+            .map(|peer| PeerStats {
+                remote_public_key: peer.remote_public_key,
+                inflight: peer.inflight(),
+                data_processing: peer.processing.load(Acquire),
+            })
+            .collect()
     }
 
     pub(crate) async fn inflight_requests(&self) -> usize {
@@ -584,6 +655,7 @@ struct RangeReq {
     linear: bool,
     user_start: u64,
     user_end: Option<u64>,
+    batch_size: u64,
     batches: Vec<u64>,
     waiters: Vec<(WaiterId, BoolReply)>,
 }
@@ -602,6 +674,8 @@ struct RoundtripQueue {
 struct Peer {
     tx: ChannelSender,
     mux: Mux,
+    /// Mirrors `inflight` and counts data in processing for readers outside the actor.
+    stats: Arc<PeerCounters>,
     /// The transport's remote public key, reported with every block it serves.
     remote_public_key: Option<[u8; 32]>,
     remote_supports_seeks: bool,
@@ -747,6 +821,8 @@ struct Actor {
     last_reopen: Option<std::time::Instant>,
     applying_reorg: bool,
     destroyed: bool,
+    /// Every live peer's counters, for [`Replicator::peer_stats`].
+    board: PeerBoard,
 }
 
 /// Minimum interval between re-probing attached peers whose channel closed while
@@ -812,6 +888,7 @@ impl Actor {
             active: false,
             had_peers: false,
             linger: 0,
+            board: PeerBoard::default(),
             not_downloading_slack: Duration::from_millis(
                 rand::thread_rng().gen_range(20_000..40_000),
             ),
@@ -879,7 +956,12 @@ impl Actor {
                             Err(_) => break,
                         }
                     }
+                    let done = batch.len();
+                    let stats = self.peer(peer).map(|p| p.stats.clone());
                     self.on_data_batch(&core, batch).await;
+                    if let Some(stats) = stats {
+                        data_done(&stats, done);
+                    }
                     continue;
                 }
                 other => other,
@@ -889,6 +971,7 @@ impl Actor {
                 break;
             }
         }
+        self.board.lock().unwrap_or_else(|e| e.into_inner()).clear();
         for p in self.peers.iter().flatten() {
             if p.answering {
                 p.mux.uncork();
@@ -922,7 +1005,16 @@ impl Actor {
                 drop(req);
             }
             Cmd::Opened { peer, handshake } => self.on_open(core, peer, handshake),
-            Cmd::Wire { peer, msg } => self.on_wire(core, peer, msg).await,
+            Cmd::Wire { peer, msg } => {
+                let is_data = matches!(msg, Wire::Data(_));
+                let stats = is_data
+                    .then(|| self.peer(peer).map(|p| p.stats.clone()))
+                    .flatten();
+                self.on_wire(core, peer, msg).await;
+                if let Some(stats) = stats {
+                    data_done(&stats, 1);
+                }
+            }
             Cmd::Closed { peer, remote } => self.on_close(core, peer, remote),
             Cmd::Drained { peer } => {
                 if let Some(p) = self.peer_mut(peer) {
@@ -1098,9 +1190,14 @@ impl Actor {
                 self.peers.push(None);
                 self.peers.len() - 1
             });
+        let stats = Arc::new(PeerCounters {
+            remote_public_key: info.remote_public_key,
+            ..PeerCounters::default()
+        });
         self.peers[id] = Some(Peer {
             tx: channel.sender(),
             mux: mux.clone(),
+            stats: stats.clone(),
             remote_public_key: info.remote_public_key,
             remote_supports_seeks: false,
             inflight: 0,
@@ -1144,7 +1241,13 @@ impl Actor {
             invalid_requests: 0,
         });
         self.if_available += 1;
-        tokio::spawn(forward(channel, id, self.tx.clone()));
+        tokio::spawn(forward(
+            channel,
+            id,
+            self.tx.clone(),
+            stats,
+            self.board.clone(),
+        ));
         true
     }
 
@@ -1184,6 +1287,12 @@ impl Actor {
             self.broadcast_range(core, id, 0, contig, false);
         }
         let _ = length;
+        if let Some(stats) = self.peer(id).map(|p| p.stats.clone()) {
+            self.board
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(id, stats);
+        }
         self.if_available -= 1;
         self.had_peers = true;
         self.order.push(id);
@@ -1193,6 +1302,10 @@ impl Actor {
     }
 
     fn on_close(&mut self, core: &Core, id: PeerId, remote: bool) {
+        self.board
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&id);
         let Some(p) = self.peer_mut(id) else { return };
         let reopen = remote && p.remote_opened && !p.remote_downloading && p.remote_uploading;
         let mux = p.mux.clone();
@@ -1633,6 +1746,7 @@ impl Actor {
             linear,
             user_start: start,
             user_end: end,
+            batch_size: current_want_batch(),
             batches: vec![],
             waiters: vec![(waiter, reply)],
         };
@@ -1824,6 +1938,7 @@ impl Actor {
         let upgrade = req.upgrade.is_some();
         if let Some(p) = self.peer_mut(peer) {
             p.inflight = p.inflight.saturating_sub(1);
+            p.stats.mark_resolved(rid);
         }
         self.request_done(core, rid, false);
         if let Some(i) = block {
@@ -1854,6 +1969,7 @@ impl Actor {
         let peer = req.peer;
         if let Some(p) = self.peer_mut(peer) {
             p.inflight = p.inflight.saturating_sub(1);
+            p.stats.mark_resolved(rid);
         }
         let req = self.request_done(core, rid, true)?;
         if let Some(q) = self.peer_mut(peer).and_then(|p| p.roundtrip_queue.as_mut()) {
@@ -2174,7 +2290,24 @@ impl Actor {
         {
             // Not in JS: a peer parks at most one inflight window of requests.
             p.invalid_requests += 1;
-            if p.invalid_requests >= MAX_INVALID_REQUESTS {
+            let count = p.invalid_requests;
+            let from = p.remote_public_key;
+            let destroyed = count >= MAX_INVALID_REQUESTS;
+            core.emit(CoreEvent::InvalidRequest {
+                from,
+                count,
+                message: if destroyed {
+                    format!(
+                        "peer exceeded max parked requests ({MAX_REMOTE_REQUESTS}); destroying mux after {count} invalid requests"
+                    )
+                } else {
+                    format!(
+                        "peer exceeded max parked requests ({MAX_REMOTE_REQUESTS}) for request {}",
+                        m.id
+                    )
+                },
+            });
+            if destroyed {
                 p.mux.destroy();
                 return;
             }
@@ -2301,9 +2434,23 @@ impl Actor {
         p.remote_requests.remove(&m.id);
         let request = m.id;
         match proof {
-            Err(_) => {
+            Err(err) => {
                 p.invalid_requests += 1;
-                if p.invalid_requests >= MAX_INVALID_REQUESTS {
+                let count = p.invalid_requests;
+                let from = p.remote_public_key;
+                let destroyed = count >= MAX_INVALID_REQUESTS;
+                core.emit(CoreEvent::InvalidRequest {
+                    from,
+                    count,
+                    message: if destroyed {
+                        format!(
+                            "invalid proof request {request}: {err}; destroying mux after {count} invalid requests"
+                        )
+                    } else {
+                        format!("invalid proof request {request}: {err}")
+                    },
+                });
+                if destroyed {
                     p.mux.destroy();
                     return;
                 }
@@ -2479,6 +2626,11 @@ impl Actor {
             Ok(None) => self.on_no_data_inner(core, id, rid, req.as_ref(), 0),
             Err(e) => {
                 self.unmark_block_request(core, req.as_ref(), &data);
+                let from = self.peer(id).and_then(|p| p.remote_public_key);
+                core.emit(CoreEvent::VerificationError {
+                    from,
+                    message: e.to_string(),
+                });
                 // JS `WRITE_FAILED`: a local storage fault is not the peer's; stop pulling.
                 if matches!(e, CoreError::Storage(_)) {
                     if let Some(p) = self.peer_mut(id) {
@@ -3134,6 +3286,7 @@ impl Actor {
         let wire = self.inflight.get(rid).expect("added").wire(rid);
         if let Some(p) = self.peer_mut(peer) {
             p.inflight += 1;
+            p.stats.mark_sent(rid);
             p.send(MSG_REQUEST, &wire);
         }
         Some(rid)
@@ -3436,10 +3589,11 @@ impl Actor {
     fn populate_range_batches(&mut self, core: &Core, ri: usize) {
         let st = core.state();
         let r = &mut self.ranges[ri];
+        let batch_size = r.batch_size;
         let mut dropped = vec![];
         r.batches.retain(|&b| {
-            let min_start = b * WANT_BATCH;
-            let max_end = min_start + WANT_BATCH;
+            let min_start = b * batch_size;
+            let max_end = min_start + batch_size;
             let start = r.start.max(min_start);
             let end = r.end.unwrap_or(max_end).min(max_end);
             let keep = start < end && st.bitfield.has_unset(start, end - start);
@@ -3456,7 +3610,7 @@ impl Actor {
                     .find_last(false, end - 1)
                     .filter(|&n| n >= r.start)
             {
-                let b = next / WANT_BATCH;
+                let b = next / batch_size;
                 if !r.batches.contains(&b) {
                     r.batches.push(b);
                 }
@@ -3495,10 +3649,10 @@ impl Actor {
         if end <= r.start || fork != p.remote_fork {
             return false;
         }
-        let (rstart, linear, rid) = (r.start, r.linear, r.id);
+        let (rstart, linear, rid, batch_size) = (r.start, r.linear, r.id, r.batch_size);
         for b in r.batches.clone() {
-            let batch_start = (b * WANT_BATCH).max(rstart);
-            let batch_end = ((b + 1) * WANT_BATCH).min(end);
+            let batch_start = (b * batch_size).max(rstart);
+            let batch_end = ((b + 1) * batch_size).min(end);
             if batch_end <= batch_start {
                 self.maybe_want(id, batch_start, Handle::RangeBatch(rid, b));
                 continue;
@@ -3787,16 +3941,17 @@ fn add_range_batch(
     mut offset: u64,
     end: u64,
 ) -> bool {
+    let batch_size = r.batch_size;
     while offset < end {
         let Some(next) = bitfield.find_first(false, offset).filter(|&n| n < end) else {
             return false;
         };
-        let b = next / WANT_BATCH;
+        let b = next / batch_size;
         if !r.batches.contains(&b) {
             r.batches.push(b);
             return true;
         }
-        offset = (b + 1) * WANT_BATCH;
+        offset = (b + 1) * batch_size;
     }
     false
 }
@@ -3828,23 +3983,118 @@ fn clamp_range(core: &Core, r: &mut RangeReq) {
     }
 }
 
-/// Reads one channel and feeds decoded messages to the actor.
-async fn forward(mut channel: protomux::Channel, peer: PeerId, tx: mpsc::UnboundedSender<Cmd>) {
+/// Saturating atomic subtraction using compare_exchange (compatible with MSRV 1.90 without
+/// deprecated `fetch_update`).
+fn atomic_saturating_sub(counter: &std::sync::atomic::AtomicUsize, n: usize) {
+    use std::sync::atomic::Ordering::{AcqRel, Acquire};
+    let mut cur = counter.load(Acquire);
+    loop {
+        let next = cur.saturating_sub(n);
+        match counter.compare_exchange_weak(cur, next, AcqRel, Acquire) {
+            Ok(_) => break,
+            Err(observed) => cur = observed,
+        }
+    }
+}
+
+/// `peer.dataProcessing--` for `n` data messages the actor handled.
+fn data_done(stats: &PeerCounters, n: usize) {
+    atomic_saturating_sub(&stats.processing, n);
+}
+
+/// Ensures every exit from [`forward`] (normal close, EOF, decode error, cancellation, or
+/// panic) removes this peer's counters from `board` and delivers [`Cmd::Closed`] exactly once.
+struct ForwardTeardown {
+    peer: PeerId,
+    tx: mpsc::UnboundedSender<Cmd>,
+    stats: Arc<PeerCounters>,
+    board: PeerBoard,
+    closed_sent: bool,
+}
+
+impl ForwardTeardown {
+    fn remove_from_board(&self) {
+        let mut board = self.board.lock().unwrap_or_else(|e| e.into_inner());
+        if board
+            .get(&self.peer)
+            .is_some_and(|entry| Arc::ptr_eq(entry, &self.stats))
+        {
+            board.remove(&self.peer);
+        }
+    }
+
+    fn send_closed(&mut self, remote: bool) {
+        if self.closed_sent {
+            return;
+        }
+        self.closed_sent = true;
+        self.remove_from_board();
+        let _ = self.tx.send(Cmd::Closed {
+            peer: self.peer,
+            remote,
+        });
+    }
+}
+
+impl Drop for ForwardTeardown {
+    fn drop(&mut self) {
+        self.send_closed(false);
+    }
+}
+
+/// Reads one channel and feeds decoded messages to the actor. A data message counts as in
+/// processing from here until the actor has verified and stored it (JS `dataProcessing`),
+/// and an answered request leaves `inflight` as soon as its reply arrives here.
+async fn forward(
+    mut channel: protomux::Channel,
+    peer: PeerId,
+    tx: mpsc::UnboundedSender<Cmd>,
+    stats: Arc<PeerCounters>,
+    board: PeerBoard,
+) {
+    let mut teardown = ForwardTeardown {
+        peer,
+        tx: tx.clone(),
+        stats: stats.clone(),
+        board,
+        closed_sent: false,
+    };
     while let Some(ev) = channel.recv().await {
-        let cmd = match ev {
-            Event::Opened { handshake } => Cmd::Opened { peer, handshake },
+        match ev {
+            Event::Opened { handshake } => {
+                if tx.send(Cmd::Opened { peer, handshake }).is_err() {
+                    break;
+                }
+            }
             Event::Message(m) => match decode_wire(m.kind, m.data.clone()) {
-                Ok(Some(msg)) => Cmd::Wire { peer, msg },
+                Ok(Some(msg)) => {
+                    if matches!(msg, Wire::Data(_)) {
+                        stats
+                            .processing
+                            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                    }
+                    let reply_rid = match &msg {
+                        Wire::Data(d) if d.request > 0 => Some(d.request),
+                        Wire::NoData(m) if m.request > 0 => Some(m.request),
+                        _ => None,
+                    };
+                    if let Some(rid) = reply_rid {
+                        stats.mark_resolved(rid);
+                    }
+                    if tx.send(Cmd::Wire { peer, msg }).is_err() {
+                        break;
+                    }
+                }
                 Ok(None) => continue,
                 Err(_) => {
                     channel.mux().destroy();
                     break;
                 }
             },
-            Event::Closed { remote } => Cmd::Closed { peer, remote },
-        };
-        if tx.send(cmd).is_err() {
-            break;
+            Event::Closed { remote } => {
+                teardown.send_closed(remote);
+                break;
+            }
         }
     }
 }
@@ -3889,6 +4139,7 @@ fn is_plain_block(d: &Data, fork: u64) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::wants::WANT_BATCH;
 
     const WAIT: Duration = Duration::from_secs(5);
 
@@ -4371,6 +4622,555 @@ mod tests {
             .expect("closed actor installed a stale specific pairer")
             .unwrap();
         drop(request);
+        a.destroy();
+        b.destroy();
+    }
+
+    #[tokio::test]
+    async fn anomaly_events_emit_invalid_request_and_verification_error() {
+        let (_dir, core) = writer_core(38, &[b"block"]).await;
+        let mut events = core.events();
+        let (mut actor, _rx) = test_actor(&core);
+        let peer_key = [0x42; 32];
+        let (id, a, _remote) = add_peer(&mut actor, &core, peer_key);
+
+        // Overflow parked requests past MAX_REMOTE_REQUESTS to trigger InvalidRequest.
+        for rid in 1..=513 {
+            actor.handle(&core, block_request(id, rid, 0)).await;
+        }
+        let mut saw_invalid = false;
+        while let Ok(ev) = events.try_recv() {
+            if let CoreEvent::InvalidRequest {
+                from,
+                count,
+                message,
+            } = ev
+            {
+                assert_eq!(from, Some(peer_key));
+                assert_eq!(count, 1);
+                assert!(!message.is_empty());
+                saw_invalid = true;
+            }
+        }
+        assert!(saw_invalid, "expected CoreEvent::InvalidRequest");
+
+        // Trigger a verification failure through after_verify.
+        actor.after_verify(
+            &core,
+            id,
+            None,
+            None,
+            Data::default(),
+            Err(CoreError::Merkle(merkle::MerkleError::InvalidProof(
+                "bad proof".into(),
+            ))),
+        );
+        let mut saw_verify_err = false;
+        while let Ok(ev) = events.try_recv() {
+            if let CoreEvent::VerificationError { from, message } = ev {
+                assert_eq!(from, Some(peer_key));
+                assert!(message.contains("bad proof"));
+                saw_verify_err = true;
+            }
+        }
+        assert!(saw_verify_err, "expected CoreEvent::VerificationError");
+        a.destroy();
+    }
+
+    #[tokio::test]
+    async fn peer_stats_excludes_unverified_channels_until_capability_admitted() {
+        let (_dir, core) = writer_core(39, &[b"block"]).await;
+        let (mut actor, _rx) = test_actor(&core);
+        let board = actor.board.clone();
+        let peer_key = [0x51; 32];
+        let ((ar, aw), (br, bw)) = protomux::memory::duplex(16);
+        let info = protomux::StreamInfo {
+            handshake_hash: Some([9; 64]),
+            remote_public_key: Some(peer_key),
+            ..Default::default()
+        };
+        let a = Mux::new(ar, aw, info.clone());
+        let b = Mux::new(br, bw, info);
+
+        assert!(actor.make_peer(&core, &a));
+        assert!(
+            board.lock().unwrap().is_empty(),
+            "unverified channel must not appear in peer_stats before capability check"
+        );
+
+        // Invalid capability must not publish stats.
+        let bad_hs = encode(&Handshake {
+            seeks: true,
+            capability: [0xee; 32],
+        });
+        actor.on_open(&core, 0, bad_hs);
+        assert!(
+            board.lock().unwrap().is_empty(),
+            "invalid capability must not publish peer_stats"
+        );
+        a.destroy();
+        b.destroy();
+
+        // A valid capability admits the peer and publishes stats.
+        let ((ar2, aw2), (br2, bw2)) = protomux::memory::duplex(16);
+        let info2 = protomux::StreamInfo {
+            handshake_hash: Some([10; 64]),
+            remote_public_key: Some(peer_key),
+            ..Default::default()
+        };
+        let a2 = Mux::new(ar2, aw2, info2.clone());
+        let b2 = Mux::new(br2, bw2, info2);
+        actor.peers[0] = None;
+        assert!(actor.make_peer(&core, &a2));
+        assert!(board.lock().unwrap().is_empty());
+
+        let good_hs = encode(&Handshake {
+            seeks: true,
+            capability: crypto::replicate_capability(true, core.key(), &[10; 64]),
+        });
+        actor.on_open(&core, 0, good_hs);
+        assert_eq!(board.lock().unwrap().len(), 1);
+        a2.destroy();
+        b2.destroy();
+    }
+
+    #[tokio::test]
+    async fn peer_stats_removes_counters_on_disconnect_without_polling() {
+        let (_dir, core) = writer_core(40, &[b"block"]).await;
+        let (mut actor, _rx) = test_actor(&core);
+        let board = actor.board.clone();
+
+        for i in 0..8u8 {
+            let ((ar, aw), (br, bw)) = protomux::memory::duplex(16);
+            let info = protomux::StreamInfo {
+                handshake_hash: Some([i; 64]),
+                remote_public_key: Some([i; 32]),
+                ..Default::default()
+            };
+            let a = Mux::new(ar, aw, info.clone());
+            let b = Mux::new(br, bw, info);
+            assert!(actor.make_peer(&core, &a));
+            let id = actor
+                .peers
+                .iter()
+                .position(Option::is_some)
+                .expect("peer slot");
+            let good_hs = encode(&Handshake {
+                seeks: true,
+                capability: crypto::replicate_capability(true, core.key(), &[i; 64]),
+            });
+            actor.on_open(&core, id, good_hs);
+            assert_eq!(board.lock().unwrap().len(), 1);
+
+            // Disconnect without ever calling peer_stats().
+            actor.on_close(&core, id, true);
+            assert_eq!(
+                board.lock().unwrap().len(),
+                0,
+                "disconnected peer counters must be removed immediately without polling peer_stats()"
+            );
+            a.destroy();
+            b.destroy();
+        }
+    }
+
+    #[tokio::test]
+    async fn peer_stats_queued_reply_does_not_double_count_as_inflight() {
+        let (_dir, core) = writer_core(41, &[b"hello"]).await;
+        let replicator = core.replicator();
+        let peer_key = [0x61; 32];
+        let ((ar, aw), (br, bw)) = protomux::memory::duplex(16);
+        let info_a = protomux::StreamInfo {
+            is_initiator: true,
+            handshake_hash: Some([11; 64]),
+            remote_public_key: Some(peer_key),
+        };
+        let info_b = protomux::StreamInfo {
+            is_initiator: false,
+            handshake_hash: Some([11; 64]),
+            remote_public_key: Some([0x62; 32]),
+        };
+        let a = Mux::new(ar, aw, info_a);
+        let b = Mux::new(br, bw, info_b);
+
+        // Create a standalone actor backed by a fresh replicator-like board so we control
+        // exact timing between `forward` queuing a Data reply and the actor handling it.
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut actor = Actor::new(
+            Arc::downgrade(&core.inner),
+            *core.discovery_key(),
+            tx,
+            Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        );
+        let rep = Replicator {
+            tx: actor.tx.clone(),
+            dk: *core.discovery_key(),
+            finding: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            shared: replicator.shared.clone(),
+            board: actor.board.clone(),
+        };
+
+        assert!(actor.make_peer(&core, &a));
+        let remote_hs = encode(&Handshake {
+            seeks: true,
+            capability: crypto::replicate_capability(false, core.key(), &[11; 64]),
+        });
+        let remote = b
+            .open_channel(ChannelOptions {
+                id: Some(core.discovery_key()),
+                handshake: &remote_hs,
+                ..ChannelOptions::new(PROTOCOL)
+            })
+            .unwrap();
+
+        // Wait for forward() to deliver Cmd::Opened and admit the peer.
+        let opened = tokio::time::timeout(WAIT, rx.recv())
+            .await
+            .expect("opened timeout")
+            .expect("opened cmd");
+        actor.handle(&core, opened).await;
+        assert_eq!(rep.peer_stats().len(), 1);
+
+        // Send a request to peer 0: inflight becomes 1, data_processing is 0.
+        let rid = actor
+            .send_request(&core, block_req(0, 0))
+            .expect("sent req");
+        assert_eq!(
+            rep.peer_stats(),
+            vec![PeerStats {
+                remote_public_key: Some(peer_key),
+                inflight: 1,
+                data_processing: 0,
+            }]
+        );
+
+        // Remote sends the Data reply matching `rid`. Do NOT run actor.handle() yet so
+        // the reply sits queued in `rx` (modeling an actor busy on a slow storage commit).
+        let reply = Data {
+            request: rid,
+            fork: 0,
+            block: Some(compact_encoding::hypercore::DataBlock {
+                index: 0,
+                value: Bytes::from_static(b"hello"),
+                nodes: vec![],
+            }),
+            ..Default::default()
+        };
+        remote.send(MSG_DATA, &reply);
+
+        // Wait until forward() receives and queues Cmd::Wire(Wire::Data).
+        let queued = tokio::time::timeout(WAIT, rx.recv())
+            .await
+            .expect("data timeout")
+            .expect("data cmd");
+
+        // While the reply is queued / in data_processing (before actor handles it),
+        // it must NOT still be counted as unanswered `inflight`!
+        let stats = rep.peer_stats();
+        assert_eq!(
+            stats,
+            vec![PeerStats {
+                remote_public_key: Some(peer_key),
+                inflight: 0,
+                data_processing: 1,
+            }],
+            "queued reply must transition from inflight to data_processing without double-counting"
+        );
+
+        // Once the actor processes the reply, both counters return to 0.
+        actor.handle(&core, queued).await;
+        assert_eq!(
+            rep.peer_stats(),
+            vec![PeerStats {
+                remote_public_key: Some(peer_key),
+                inflight: 0,
+                data_processing: 0,
+            }]
+        );
+
+        // Two requests inflight, one answered with Data and queued, one still unanswered:
+        // visible inflight must be 1 (only the unanswered one) and data_processing must be 1.
+        let rid1 = actor.send_request(&core, block_req(0, 0)).expect("req 1");
+        let rid2 = actor.send_request(&core, block_req(0, 0)).expect("req 2");
+        assert_eq!(
+            rep.peer_stats(),
+            vec![PeerStats {
+                remote_public_key: Some(peer_key),
+                inflight: 2,
+                data_processing: 0,
+            }]
+        );
+        let reply1 = Data {
+            request: rid1,
+            fork: 0,
+            block: Some(compact_encoding::hypercore::DataBlock {
+                index: 0,
+                value: Bytes::from_static(b"hello"),
+                nodes: vec![],
+            }),
+            ..Default::default()
+        };
+        remote.send(MSG_DATA, &reply1);
+        let queued1 = tokio::time::timeout(WAIT, rx.recv())
+            .await
+            .expect("data1 timeout")
+            .expect("data1 cmd");
+        assert_eq!(
+            rep.peer_stats(),
+            vec![PeerStats {
+                remote_public_key: Some(peer_key),
+                inflight: 1,
+                data_processing: 1,
+            }]
+        );
+        actor.handle(&core, queued1).await;
+        assert_eq!(
+            rep.peer_stats(),
+            vec![PeerStats {
+                remote_public_key: Some(peer_key),
+                inflight: 1,
+                data_processing: 0,
+            }]
+        );
+
+        // Second request answered with NoData and queued: visible inflight drops to 0 immediately.
+        remote.send(
+            MSG_NO_DATA,
+            &NoData {
+                request: rid2,
+                reason: 0,
+            },
+        );
+        let queued2 = tokio::time::timeout(WAIT, rx.recv())
+            .await
+            .expect("nodata timeout")
+            .expect("nodata cmd");
+        assert_eq!(
+            rep.peer_stats(),
+            vec![PeerStats {
+                remote_public_key: Some(peer_key),
+                inflight: 0,
+                data_processing: 0,
+            }]
+        );
+        actor.handle(&core, queued2).await;
+        assert_eq!(
+            rep.peer_stats(),
+            vec![PeerStats {
+                remote_public_key: Some(peer_key),
+                inflight: 0,
+                data_processing: 0,
+            }]
+        );
+
+        a.destroy();
+        b.destroy();
+    }
+
+    #[tokio::test]
+    async fn peer_stats_late_reply_to_cancelled_request_preserves_live_inflight() {
+        let (_dir, core) = writer_core(42, &[b"hello", b"world"]).await;
+        let replicator = core.replicator();
+        let peer_key = [0x71; 32];
+        let ((ar, aw), (br, bw)) = protomux::memory::duplex(16);
+        let info_a = protomux::StreamInfo {
+            is_initiator: true,
+            handshake_hash: Some([12; 64]),
+            remote_public_key: Some(peer_key),
+        };
+        let info_b = protomux::StreamInfo {
+            is_initiator: false,
+            handshake_hash: Some([12; 64]),
+            remote_public_key: Some([0x72; 32]),
+        };
+        let a = Mux::new(ar, aw, info_a);
+        let b = Mux::new(br, bw, info_b);
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut actor = Actor::new(
+            Arc::downgrade(&core.inner),
+            *core.discovery_key(),
+            tx,
+            Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        );
+        let rep = Replicator {
+            tx: actor.tx.clone(),
+            dk: *core.discovery_key(),
+            finding: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            shared: replicator.shared.clone(),
+            board: actor.board.clone(),
+        };
+
+        assert!(actor.make_peer(&core, &a));
+        let remote_hs = encode(&Handshake {
+            seeks: true,
+            capability: crypto::replicate_capability(false, core.key(), &[12; 64]),
+        });
+        let remote = b
+            .open_channel(ChannelOptions {
+                id: Some(core.discovery_key()),
+                handshake: &remote_hs,
+                ..ChannelOptions::new(PROTOCOL)
+            })
+            .unwrap();
+
+        let opened = tokio::time::timeout(WAIT, rx.recv())
+            .await
+            .expect("opened timeout")
+            .expect("opened cmd");
+        actor.handle(&core, opened).await;
+
+        // Send two requests to peer 0; cancel rid1 (e.g. another peer served block 0) while
+        // rid2 remains genuinely unanswered.
+        let rid1 = actor.send_request(&core, block_req(0, 0)).expect("req 1");
+        let _rid2 = actor.send_request(&core, block_req(0, 1)).expect("req 2");
+        assert_eq!(rep.peer_stats()[0].inflight, 2);
+
+        actor.cancel_request(&core, rid1);
+        assert_eq!(rep.peer_stats()[0].inflight, 1);
+
+        // Peer sends a late Data reply for the already-cancelled rid1. While it sits queued
+        // in rx, rid2 is still unanswered, so peer_stats() MUST still report inflight == 1.
+        let late = Data {
+            request: rid1,
+            fork: 0,
+            block: Some(compact_encoding::hypercore::DataBlock {
+                index: 0,
+                value: Bytes::from_static(b"hello"),
+                nodes: vec![],
+            }),
+            ..Default::default()
+        };
+        remote.send(MSG_DATA, &late);
+        let queued_late = tokio::time::timeout(WAIT, rx.recv())
+            .await
+            .expect("late data timeout")
+            .expect("late data cmd");
+        assert_eq!(
+            rep.peer_stats(),
+            vec![PeerStats {
+                remote_public_key: Some(peer_key),
+                inflight: 1,
+                data_processing: 1,
+            }],
+            "late reply to cancelled request must not hide another unanswered inflight request"
+        );
+
+        // Once processed, data_processing returns to 0 and rid2 stays inflight == 1.
+        actor.handle(&core, queued_late).await;
+        assert_eq!(
+            rep.peer_stats(),
+            vec![PeerStats {
+                remote_public_key: Some(peer_key),
+                inflight: 1,
+                data_processing: 0,
+            }]
+        );
+
+        // Same check for a late NoData reply to a cancelled request.
+        remote.send(
+            MSG_NO_DATA,
+            &NoData {
+                request: rid1,
+                reason: 0,
+            },
+        );
+        let queued_late_nodata = tokio::time::timeout(WAIT, rx.recv())
+            .await
+            .expect("late nodata timeout")
+            .expect("late nodata cmd");
+        assert_eq!(
+            rep.peer_stats(),
+            vec![PeerStats {
+                remote_public_key: Some(peer_key),
+                inflight: 1,
+                data_processing: 0,
+            }],
+            "late NoData for cancelled request must not hide another unanswered inflight request"
+        );
+        actor.handle(&core, queued_late_nodata).await;
+        assert_eq!(rep.peer_stats()[0].inflight, 1);
+
+        a.destroy();
+        b.destroy();
+    }
+
+    #[tokio::test]
+    async fn peer_stats_removes_counters_on_reader_decode_error() {
+        let (_dir, core) = writer_core(43, &[b"block"]).await;
+        let replicator = core.replicator();
+        let peer_key = [0x81; 32];
+        let ((ar, aw), (br, bw)) = protomux::memory::duplex(16);
+        let info_a = protomux::StreamInfo {
+            is_initiator: true,
+            handshake_hash: Some([13; 64]),
+            remote_public_key: Some(peer_key),
+        };
+        let info_b = protomux::StreamInfo {
+            is_initiator: false,
+            handshake_hash: Some([13; 64]),
+            remote_public_key: Some([0x82; 32]),
+        };
+        let a = Mux::new(ar, aw, info_a);
+        let b = Mux::new(br, bw, info_b);
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut actor = Actor::new(
+            Arc::downgrade(&core.inner),
+            *core.discovery_key(),
+            tx,
+            Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        );
+        let rep = Replicator {
+            tx: actor.tx.clone(),
+            dk: *core.discovery_key(),
+            finding: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            shared: replicator.shared.clone(),
+            board: actor.board.clone(),
+        };
+
+        assert!(actor.make_peer(&core, &a));
+        let remote_hs = encode(&Handshake {
+            seeks: true,
+            capability: crypto::replicate_capability(false, core.key(), &[13; 64]),
+        });
+        let remote = b
+            .open_channel(ChannelOptions {
+                id: Some(core.discovery_key()),
+                handshake: &remote_hs,
+                ..ChannelOptions::new(PROTOCOL)
+            })
+            .unwrap();
+
+        let opened = tokio::time::timeout(WAIT, rx.recv())
+            .await
+            .expect("opened timeout")
+            .expect("opened cmd");
+        actor.handle(&core, opened).await;
+        assert_eq!(rep.peer_stats().len(), 1);
+
+        // Send a truncated/corrupt MSG_DATA frame so decode_wire returns Err in forward().
+        remote.send_raw(MSG_DATA, &[0xff, 0xff]);
+
+        // Reader must deliver Cmd::Closed on decode error instead of silently exiting.
+        let closed = tokio::time::timeout(Duration::from_millis(500), rx.recv())
+            .await
+            .expect("reader decode error must send Cmd::Closed without hanging")
+            .expect("closed cmd");
+        assert!(
+            matches!(closed, Cmd::Closed { peer: 0, .. }),
+            "expected Cmd::Closed for peer 0"
+        );
+        actor.handle(&core, closed).await;
+        assert!(
+            rep.peer_stats().is_empty(),
+            "peer counters must be removed after reader decode error"
+        );
+        assert!(
+            actor.board.lock().unwrap().is_empty(),
+            "board must drop counters on reader decode error"
+        );
+
         a.destroy();
         b.destroy();
     }
