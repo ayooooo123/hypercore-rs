@@ -4160,24 +4160,44 @@ fn matching_request(req: &Req, data: &Data) -> bool {
     req.fork == data.fork
 }
 
-/// True when `data` supplied the exact proof node count we requested for a block or hash (with
-/// no upgrade) and verification stopped at the expected local anchor node (`missing`) that a
-/// concurrent local `clear()` deleted while the request was in flight.
+/// True when `data` supplied the exact proof node count we requested for a block or hash
+/// (either standalone or combined with an upgrade whose `start` is past the requested node)
+/// and verification stopped at the expected local anchor node (`missing`) that a concurrent
+/// local `clear()` deleted while the request was in flight.
 fn is_cleared_local_anchor(req: &Req, data: &Data, missing: u64) -> bool {
-    if req.upgrade.is_some() || data.upgrade.is_some() || data.seek.is_some() {
+    if data.seek.is_some() {
         return false;
     }
-    let (start_index, asked_nodes, provided_nodes) = match (&req.block, &data.block) {
-        (Some(rb), Some(db)) if rb.index == db.index => (2 * rb.index, rb.nodes, db.nodes.len()),
+    let (start_index, last_index, asked_nodes, provided_nodes) = match (&req.block, &data.block) {
+        (Some(rb), Some(db)) if rb.index == db.index => {
+            (2 * rb.index, rb.index, rb.nodes, db.nodes.len())
+        }
         (None, None) => match (&req.hash, &data.hash) {
             (Some(rh), Some(dh)) if rh.index == dh.index => {
                 // Hash proofs include the target node itself plus `nodes` sibling nodes.
-                (rh.index, rh.nodes, dh.nodes.len().saturating_sub(1))
+                (
+                    rh.index,
+                    flat_tree::right_span(rh.index) / 2,
+                    rh.nodes,
+                    dh.nodes.len().saturating_sub(1),
+                )
             }
             _ => return false,
         },
         _ => return false,
     };
+    // When an upgrade is attached, only nodes strictly below `upgrade.start` are verified
+    // against a local anchor node (matching `merkle::proof`); nodes at or above `upgrade.start`
+    // are anchored by the upgrade proof itself, so a missing local node cannot be from `clear()`.
+    if let Some(start) = req
+        .upgrade
+        .as_ref()
+        .map(|u| u.start)
+        .or_else(|| data.upgrade.as_ref().map(|u| u.start))
+        && last_index >= start
+    {
+        return false;
+    }
     if asked_nodes > 64 || provided_nodes as u64 != asked_nodes {
         return false;
     }
@@ -5459,14 +5479,35 @@ mod tests {
                 .await;
         }
 
-        // Request block 0 (waiter 1) — sent as rid_a to one of the peers.
+        // Request block 0 (waiter 1). With 2 active peers, `add_block` sends the primary
+        // request to one peer and may also hotswap-send a duplicate to the second idle peer;
+        // fail the first request (`rid_a`) with a local storage error so `rid_a` is freed,
+        // and leave block 0 waiting (if a hotswap copy existed on the other peer, cancel that
+        // peer first or ensure only the unpaused peer handles the next request).
         let (reply0, _rx0) = oneshot::channel();
         actor.add_block(&reader, 0, 1, reply0);
-        let rid_a = actor.blocks.get(&0).unwrap().inflight[0];
+        // Pick the request sent to one peer; pause the other peer beforehand if hotswap
+        // duplicated block 0, or keep a single deterministic inflight request on `peer_a`.
+        let block0_rids = actor.blocks.get(&0).unwrap().inflight.clone();
+        let rid_a = block0_rids[0];
         let peer_a = actor.inflight.get(rid_a).unwrap().peer;
+        let peer_b = if peer_a == p0 { p1 } else { p0 };
+        // If hotswap sent a second request for block 0 to peer_b, finish it with NoData so
+        // only `rid_a` is in flight for block 0 and `rid_a` is the sole freed ID.
+        for &extra_rid in &block0_rids[1..] {
+            let extra_peer = actor.inflight.get(extra_rid).unwrap().peer;
+            let extra_req = actor.on_request_roundtrip(&reader, extra_rid);
+            actor.on_no_data_inner(&reader, extra_peer, Some(extra_rid), extra_req.as_ref(), 0);
+        }
+        // Clear any freed IDs from hotswap cleanup so `rid_a` is the next ID allocated on reuse.
+        actor.inflight.free.clear();
+        // Keep `peer_b` paused until after we finish `rid_a` so `after_verify` doesn't race.
+        actor.peer_mut(peer_b).unwrap().paused = true;
+
         let req_a = actor.on_request_roundtrip(&reader, rid_a).unwrap();
 
         // Simulate a local tree-read storage error while verifying rid_a.
+        // This pauses `peer_a` and MUST clear `rid_a` from `blocks[0].inflight`.
         actor.after_verify(
             &reader,
             peer_a,
@@ -5478,9 +5519,23 @@ mod tests {
             ))),
         );
 
-        // Request block 1 (waiter 2) — the freed wire ID `rid_a` is reused for block 1!
+        // Unpause `peer_b` and send block 1 directly via `send_block_request` (avoiding the
+        // randomized `self.queued` order between block 0 and block 1). The freed wire ID
+        // `rid_a` MUST be reused deterministically for block 1!
+        actor.peer_mut(peer_b).unwrap().paused = false;
         let (reply1, _rx1) = oneshot::channel();
-        actor.add_block(&reader, 1, 2, reply1);
+        actor.blocks.insert(
+            1,
+            BlockReq {
+                priority: 1,
+                waiters: vec![(2, reply1)],
+                inflight: vec![],
+                queued: false,
+                hotswap: None,
+            },
+        );
+        let req_b = actor.make_request(&reader, peer_b, false, 1, 2).unwrap();
+        assert!(actor.send_block_request(&reader, req_b, 1));
         let rid_b = actor.blocks.get(&1).unwrap().inflight[0];
         assert_eq!(
             rid_b, rid_a,
@@ -5652,6 +5707,207 @@ mod tests {
         assert!(
             saw_verify_err,
             "genuinely incomplete peer proof must still emit CoreEvent::VerificationError"
+        );
+
+        a.destroy();
+    }
+
+    #[tokio::test]
+    async fn concurrent_clear_during_block_and_upgrade_verify_retries_without_verification_error() {
+        // Writer has 6 blocks; reader starts synced at length 4 with block 0 locally present
+        // (holding sibling node 2) so requesting block 1 with a combined upgrade (4 -> 6) asks
+        // for `nodes = 0`. A concurrent local `clear(0, 1)` deletes node 2 before the reply
+        // arrives, causing `verify()` to hit `MissingNode(2)`.
+        let (_wdir, writer) = writer_core(50, &[b"b0", b"b1", b"b2", b"b3", b"b4", b"b5"]).await;
+        let rdir = tempfile::tempdir().unwrap();
+        let rstore = crate::storage::Store::open(rdir.path()).unwrap();
+        let reader = Core::open(
+            &rstore,
+            crate::CoreOptions {
+                key: Some(*writer.key()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        // Sync reader to length 4 and download block 0 so local storage holds sibling node 2.
+        let writer_at_4 = {
+            let (_dir4, w4) = writer_core(50, &[b"b0", b"b1", b"b2", b"b3"]).await;
+            w4.proof_for(
+                &ProofRequest {
+                    block: Some(RequestBlock { index: 0, nodes: 2 }),
+                    upgrade: Some(RequestUpgrade {
+                        start: 0,
+                        length: 4,
+                    }),
+                    ..Default::default()
+                },
+                true,
+            )
+            .unwrap()
+        };
+        reader.verify(writer_at_4, None).await.unwrap();
+        assert_eq!(reader.length(), 4);
+        assert!(reader.has(0) && !reader.has(1));
+
+        let mut events = reader.events();
+        let (mut actor, _rx) = test_actor(&reader);
+        let peer_key = [0xa3; 32];
+        let (id, a, mut remote) = add_peer(&mut actor, &reader, peer_key);
+        // Queue block 1 first (making `is_downloading()` true so `close_if_idle` keeps the
+        // peer open), then deliver initial Sync(uploading=false) so `remote_length=6`,
+        // `length_acked=4`, `can_upgrade=true` and `self.upgrade` are recorded without sending
+        // a bare upgrade yet; then announce the range and flip uploading=true.
+        let (reply1, _rx1) = oneshot::channel();
+        actor.add_block(&reader, 1, 20, reply1);
+        actor
+            .handle(
+                &reader,
+                Cmd::Wire {
+                    peer: id,
+                    msg: Wire::Sync(Sync {
+                        fork: 0,
+                        length: 6,
+                        remote_length: 4,
+                        downloading: true,
+                        uploading: false,
+                        can_upgrade: true,
+                        has_manifest: true,
+                        allow_push: false,
+                    }),
+                },
+            )
+            .await;
+        actor
+            .handle(
+                &reader,
+                Cmd::Wire {
+                    peer: id,
+                    msg: Wire::Range(Range {
+                        drop: false,
+                        start: 0,
+                        length: 6,
+                    }),
+                },
+            )
+            .await;
+        actor
+            .handle(
+                &reader,
+                Cmd::Wire {
+                    peer: id,
+                    msg: Wire::Sync(Sync {
+                        fork: 0,
+                        length: 6,
+                        remote_length: 4,
+                        downloading: true,
+                        uploading: true,
+                        can_upgrade: true,
+                        has_manifest: true,
+                        allow_push: false,
+                    }),
+                },
+            )
+            .await;
+        let rid = actor.blocks.get(&1).unwrap().inflight[0];
+        let sent_req = actor.inflight.get(rid).unwrap().wire(rid);
+        assert_eq!(sent_req.block.unwrap().index, 1);
+        assert_eq!(sent_req.block.unwrap().nodes, 0);
+        assert_eq!(
+            sent_req.upgrade,
+            Some(RequestUpgrade {
+                start: 4,
+                length: 2,
+            })
+        );
+        // Drain the initial MSG_REQUEST sent on the wire.
+        let _ = next_message(&mut remote, MSG_REQUEST).await;
+
+        // Peer builds a valid combined block+upgrade proof for exactly what we asked.
+        let mut valid_reply = writer
+            .proof_for(
+                &ProofRequest {
+                    block: sent_req.block,
+                    upgrade: sent_req.upgrade,
+                    ..Default::default()
+                },
+                false,
+            )
+            .unwrap();
+        valid_reply.request = rid;
+        assert!(valid_reply.upgrade.is_some());
+
+        // Concurrently, local clear(0, 1) deletes block 0 and sibling node 2.
+        reader.clear(0, 1).await.unwrap();
+
+        // Deliver the valid combined reply: verification hits MissingNode(2).
+        actor
+            .handle(
+                &reader,
+                Cmd::Wire {
+                    peer: id,
+                    msg: Wire::Data(Box::new(valid_reply)),
+                },
+            )
+            .await;
+
+        assert!(
+            !actor.peer(id).unwrap().paused,
+            "peer must not be paused when local clear removed anchor node for block+upgrade proof"
+        );
+        while let Ok(ev) = events.try_recv() {
+            assert!(
+                !matches!(ev, CoreEvent::VerificationError { .. }),
+                "concurrent local clear during combined block+upgrade verify must not emit VerificationError, got: {ev:?}"
+            );
+        }
+
+        // Actor must retry block 1 with updated proof requirements (`nodes > 0`).
+        let raw_retry = next_message(&mut remote, MSG_REQUEST).await;
+        let retry_req: Request = decode(raw_retry).unwrap();
+        assert_eq!(retry_req.block.unwrap().index, 1);
+        assert!(
+            retry_req.block.unwrap().nodes > 0,
+            "retry request must ask for the newly missing proof nodes"
+        );
+
+        // Delivering a genuinely incomplete combined block+upgrade proof (0 block nodes when
+        // retry_req asked for >0) MUST still emit VerificationError and pause the peer!
+        let mut forged_reply = writer
+            .proof_for(
+                &ProofRequest {
+                    block: Some(RequestBlock { index: 1, nodes: 0 }),
+                    upgrade: retry_req.upgrade,
+                    ..Default::default()
+                },
+                false,
+            )
+            .unwrap();
+        forged_reply.request = retry_req.id;
+        actor
+            .handle(
+                &reader,
+                Cmd::Wire {
+                    peer: id,
+                    msg: Wire::Data(Box::new(forged_reply)),
+                },
+            )
+            .await;
+        assert!(
+            actor.peer(id).unwrap().paused,
+            "peer sending incomplete combined block+upgrade proof must still be paused"
+        );
+        let mut saw_verify_err = false;
+        while let Ok(ev) = events.try_recv() {
+            if let CoreEvent::VerificationError { from, message } = ev {
+                assert_eq!(from, Some(peer_key));
+                assert!(!message.is_empty());
+                saw_verify_err = true;
+            }
+        }
+        assert!(
+            saw_verify_err,
+            "genuinely incomplete combined block+upgrade proof must still emit CoreEvent::VerificationError"
         );
 
         a.destroy();
