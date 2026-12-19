@@ -2595,6 +2595,9 @@ impl Actor {
         if reorg {
             if let Err(e) = self.on_reorg_data(core, id, rid, &data).await {
                 self.unmark_block_request(core, req.as_ref(), &data);
+                if let (Some(rid), Some(req)) = (rid, req.as_ref()) {
+                    self.clear_request(core, rid, req);
+                }
                 if !e.is_local_storage_error() {
                     let from = self.peer(id).and_then(|p| p.remote_public_key);
                     core.emit(CoreEvent::VerificationError {
@@ -2637,11 +2640,29 @@ impl Actor {
             Ok(None) => self.on_no_data_inner(core, id, rid, req.as_ref(), 0),
             Err(e) => {
                 self.unmark_block_request(core, req.as_ref(), &data);
-                // JS `WRITE_FAILED`: a local storage fault is not the peer's; stop pulling.
+                // JS `WRITE_FAILED`: a local storage fault is not the peer's; stop pulling,
+                // but still detach the freed wire request ID from pending trackers so ID reuse
+                // cannot cross-cancel an unrelated request.
                 if e.is_local_storage_error() {
+                    if let (Some(rid), Some(req)) = (rid, req.as_ref()) {
+                        self.clear_request(core, rid, req);
+                    }
                     if let Some(p) = self.peer_mut(id) {
                         p.paused = true;
                     }
+                    return;
+                }
+                // A concurrent local `clear()` can delete a tree node we already held when
+                // computing `req.block.nodes` / `req.hash.nodes`. If the peer supplied the
+                // exact proof depth we asked for and verification stopped at that now-missing
+                // local anchor node, retry cleanly with updated proof requirements instead of
+                // reporting a peer verification error.
+                if let CoreError::Merkle(merkle::MerkleError::MissingNode(missing)) = &e
+                    && req
+                        .as_ref()
+                        .is_some_and(|r| is_cleared_local_anchor(r, &data, *missing))
+                {
+                    self.on_no_data_inner(core, id, rid, req.as_ref(), 0);
                     return;
                 }
                 let from = self.peer(id).and_then(|p| p.remote_public_key);
@@ -4139,6 +4160,34 @@ fn matching_request(req: &Req, data: &Data) -> bool {
     req.fork == data.fork
 }
 
+/// True when `data` supplied the exact proof node count we requested for a block or hash (with
+/// no upgrade) and verification stopped at the expected local anchor node (`missing`) that a
+/// concurrent local `clear()` deleted while the request was in flight.
+fn is_cleared_local_anchor(req: &Req, data: &Data, missing: u64) -> bool {
+    if req.upgrade.is_some() || data.upgrade.is_some() || data.seek.is_some() {
+        return false;
+    }
+    let (start_index, asked_nodes, provided_nodes) = match (&req.block, &data.block) {
+        (Some(rb), Some(db)) if rb.index == db.index => (2 * rb.index, rb.nodes, db.nodes.len()),
+        (None, None) => match (&req.hash, &data.hash) {
+            (Some(rh), Some(dh)) if rh.index == dh.index => {
+                // Hash proofs include the target node itself plus `nodes` sibling nodes.
+                (rh.index, rh.nodes, dh.nodes.len().saturating_sub(1))
+            }
+            _ => return false,
+        },
+        _ => return false,
+    };
+    if asked_nodes > 64 || provided_nodes as u64 != asked_nodes {
+        return false;
+    }
+    let mut ite = flat_tree::Iter::new(start_index);
+    for _ in 0..asked_nodes {
+        ite.parent();
+    }
+    ite.index == missing
+}
+
 fn is_plain_block(d: &Data, fork: u64) -> bool {
     d.request != 0
         && d.block.is_some()
@@ -5357,6 +5406,253 @@ mod tests {
         let nd: NoData = decode(raw).unwrap();
         assert_eq!(nd.request, req.id);
         assert_eq!(nd.reason, NOT_AVAILABLE);
+
+        a.destroy();
+    }
+
+    #[tokio::test]
+    async fn local_storage_error_clears_request_tracking_before_id_reuse() {
+        let (_wdir, writer) = writer_core(48, &[b"b0", b"b1", b"b2", b"b3"]).await;
+        let rdir = tempfile::tempdir().unwrap();
+        let rstore = crate::storage::Store::open(rdir.path()).unwrap();
+        let reader = Core::open(
+            &rstore,
+            crate::CoreOptions {
+                key: Some(*writer.key()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        // Sync reader's tree length to 4 without downloading blocks 0 or 1.
+        let upgrade_proof = writer
+            .proof_for(
+                &ProofRequest {
+                    upgrade: Some(RequestUpgrade {
+                        start: 0,
+                        length: 4,
+                    }),
+                    ..Default::default()
+                },
+                true,
+            )
+            .unwrap();
+        reader.verify(upgrade_proof, None).await.unwrap();
+        assert_eq!(reader.length(), 4);
+
+        let (mut actor, _rx) = test_actor(&reader);
+        let (p0, a0, _r0) = add_peer(&mut actor, &reader, [0xa0; 32]);
+        let (p1, a1, _r1) = add_peer(&mut actor, &reader, [0xa1; 32]);
+        for id in [p0, p1] {
+            actor.handle(&reader, sync(id, 0, 4)).await;
+            actor
+                .handle(
+                    &reader,
+                    Cmd::Wire {
+                        peer: id,
+                        msg: Wire::Range(Range {
+                            drop: false,
+                            start: 0,
+                            length: 4,
+                        }),
+                    },
+                )
+                .await;
+        }
+
+        // Request block 0 (waiter 1) — sent as rid_a to one of the peers.
+        let (reply0, _rx0) = oneshot::channel();
+        actor.add_block(&reader, 0, 1, reply0);
+        let rid_a = actor.blocks.get(&0).unwrap().inflight[0];
+        let peer_a = actor.inflight.get(rid_a).unwrap().peer;
+        let req_a = actor.on_request_roundtrip(&reader, rid_a).unwrap();
+
+        // Simulate a local tree-read storage error while verifying rid_a.
+        actor.after_verify(
+            &reader,
+            peer_a,
+            Some(rid_a),
+            Some(req_a),
+            Data::default(),
+            Err(CoreError::Merkle(merkle::MerkleError::Storage(
+                "local read io error".into(),
+            ))),
+        );
+
+        // Request block 1 (waiter 2) — the freed wire ID `rid_a` is reused for block 1!
+        let (reply1, _rx1) = oneshot::channel();
+        actor.add_block(&reader, 1, 2, reply1);
+        let rid_b = actor.blocks.get(&1).unwrap().inflight[0];
+        assert_eq!(
+            rid_b, rid_a,
+            "expected freed wire request ID to be reused for block 1"
+        );
+        assert!(
+            actor.inflight.get(rid_b).is_some(),
+            "block 1 request must be active in inflight"
+        );
+
+        // Now cancel/time out block 0 (waiter 1): must NOT cancel unrelated block 1's reused ID!
+        actor.cancel(&reader, 1);
+        assert!(
+            actor
+                .inflight
+                .get(rid_b)
+                .is_some_and(|r| r.block.is_some_and(|b| b.index == 1)),
+            "cancelling block 0 after a local storage error must not cancel unrelated block 1 reusing the freed request ID"
+        );
+
+        a0.destroy();
+        a1.destroy();
+    }
+
+    #[tokio::test]
+    async fn concurrent_clear_during_verify_retries_without_verification_error_while_forged_proof_emits()
+     {
+        let (_wdir, writer) = writer_core(49, &[b"b0", b"b1", b"b2", b"b3"]).await;
+        let rdir = tempfile::tempdir().unwrap();
+        let rstore = crate::storage::Store::open(rdir.path()).unwrap();
+        let reader = Core::open(
+            &rstore,
+            crate::CoreOptions {
+                key: Some(*writer.key()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        // Sync reader with length=4 and download block 0 so local storage holds sibling node 2
+        // (and node 1, etc.) needed to verify block 1 with `nodes = 0`.
+        let p0 = writer
+            .proof_for(
+                &ProofRequest {
+                    block: Some(RequestBlock { index: 0, nodes: 2 }),
+                    upgrade: Some(RequestUpgrade {
+                        start: 0,
+                        length: 4,
+                    }),
+                    ..Default::default()
+                },
+                true,
+            )
+            .unwrap();
+        reader.verify(p0, None).await.unwrap();
+        assert!(reader.has(0) && !reader.has(1));
+
+        let mut events = reader.events();
+        let (mut actor, _rx) = test_actor(&reader);
+        let peer_key = [0xa2; 32];
+        let (id, a, mut remote) = add_peer(&mut actor, &reader, peer_key);
+        actor.handle(&reader, sync(id, 0, 4)).await;
+        actor
+            .handle(
+                &reader,
+                Cmd::Wire {
+                    peer: id,
+                    msg: Wire::Range(Range {
+                        drop: false,
+                        start: 0,
+                        length: 4,
+                    }),
+                },
+            )
+            .await;
+
+        // Reader requests block 1. Because sibling node 2 is locally present, missing_nodes == 0.
+        let (reply1, _rx1) = oneshot::channel();
+        actor.add_block(&reader, 1, 10, reply1);
+        let rid = actor.blocks.get(&1).unwrap().inflight[0];
+        let sent_req = actor.inflight.get(rid).unwrap().wire(rid);
+        let asked_nodes = sent_req.block.unwrap().nodes;
+        assert_eq!(asked_nodes, 0, "node 2 is present locally before clear");
+        // Drain the initial MSG_REQUEST sent on the wire.
+        let _ = next_message(&mut remote, MSG_REQUEST).await;
+
+        // Peer builds a valid proof for exactly what we asked (`nodes = 0`).
+        let mut valid_reply = writer
+            .proof_for(
+                &ProofRequest {
+                    block: Some(RequestBlock {
+                        index: 1,
+                        nodes: asked_nodes,
+                    }),
+                    ..Default::default()
+                },
+                false,
+            )
+            .unwrap();
+        valid_reply.request = rid;
+
+        // Concurrently, local clear(0, 1) removes block 0 and its tree node 2 before reply arrives.
+        reader.clear(0, 1).await.unwrap();
+
+        // Deliver the valid reply: verification hits MissingNode(2) because we cleared locally.
+        actor
+            .handle(
+                &reader,
+                Cmd::Wire {
+                    peer: id,
+                    msg: Wire::Data(Box::new(valid_reply)),
+                },
+            )
+            .await;
+
+        assert!(
+            !actor.peer(id).unwrap().paused,
+            "peer must not be paused when local clear removed a verification node"
+        );
+        while let Ok(ev) = events.try_recv() {
+            assert!(
+                !matches!(ev, CoreEvent::VerificationError { .. }),
+                "concurrent local clear deleting verification node must not emit VerificationError, got: {ev:?}"
+            );
+        }
+
+        // Actor must retry block 1 with updated proof requirements (`nodes > 0`).
+        let raw_retry = next_message(&mut remote, MSG_REQUEST).await;
+        let retry_req: Request = decode(raw_retry).unwrap();
+        assert_eq!(retry_req.block.unwrap().index, 1);
+        assert!(
+            retry_req.block.unwrap().nodes > 0,
+            "retry request must ask for the newly missing proof nodes"
+        );
+
+        // Now deliver a genuinely incomplete peer proof (0 nodes when retry_req asked for >0):
+        // this MUST still emit VerificationError and pause the peer!
+        let bad_reply = Data {
+            request: retry_req.id,
+            fork: 0,
+            block: Some(compact_encoding::hypercore::DataBlock {
+                index: 1,
+                value: Bytes::from_static(b"b1"),
+                nodes: vec![],
+            }),
+            ..Default::default()
+        };
+        actor
+            .handle(
+                &reader,
+                Cmd::Wire {
+                    peer: id,
+                    msg: Wire::Data(Box::new(bad_reply)),
+                },
+            )
+            .await;
+        assert!(
+            actor.peer(id).unwrap().paused,
+            "peer sending genuinely incomplete proof must still be paused"
+        );
+        let mut saw_verify_err = false;
+        while let Ok(ev) = events.try_recv() {
+            if let CoreEvent::VerificationError { from, message } = ev {
+                assert_eq!(from, Some(peer_key));
+                assert!(!message.is_empty());
+                saw_verify_err = true;
+            }
+        }
+        assert!(
+            saw_verify_err,
+            "genuinely incomplete peer proof must still emit CoreEvent::VerificationError"
+        );
 
         a.destroy();
     }
