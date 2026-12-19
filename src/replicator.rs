@@ -16,7 +16,7 @@
 //! `CoreEvent::Download` reaches subscribers through the core's bounded event channel: a
 //! subscriber more than 256 events behind loses events (JS emits each one synchronously).
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, Weak};
@@ -221,17 +221,38 @@ pub struct PeerStats {
 /// The live counters behind one [`PeerStats`]. The actor and the channel reader update them;
 /// readers never wait on the actor, which may be busy verifying the very data they count.
 ///
-/// `queued_replies` tracks answered requests whose `Data` message has already arrived at
-/// [`forward`] and been queued into `processing` (or whose `NoData` reply is queued) before
-/// the actor drains `rx` and runs `on_request_roundtrip`. Subtracting `queued_replies` from
-/// `inflight` in [`Replicator::peer_stats`] prevents a queued reply from being double-counted
-/// as an unanswered in-flight request while the actor is busy on a slow storage commit.
+/// `unanswered` holds the exact set of request IDs sent to this peer that have neither been
+/// answered on the wire nor cancelled by the actor. Both [`forward`] (on reply receipt) and
+/// the actor (on cancel/roundtrip) remove `rid` idempotently, so a late reply for an already
+/// cancelled request is a no-op and never hides another genuinely unanswered request.
 #[derive(Default)]
 struct PeerCounters {
     remote_public_key: Option<[u8; 32]>,
-    inflight: std::sync::atomic::AtomicUsize,
+    unanswered: Mutex<HashSet<ReqId>>,
     processing: std::sync::atomic::AtomicUsize,
-    queued_replies: std::sync::atomic::AtomicUsize,
+}
+
+impl PeerCounters {
+    fn mark_sent(&self, rid: ReqId) {
+        self.unanswered
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(rid);
+    }
+
+    fn mark_resolved(&self, rid: ReqId) {
+        self.unanswered
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&rid);
+    }
+
+    fn inflight(&self) -> usize {
+        self.unanswered
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .len()
+    }
 }
 
 type PeerBoard = Arc<Mutex<HashMap<PeerId, Arc<PeerCounters>>>>;
@@ -460,18 +481,10 @@ impl Replicator {
         let board = self.board.lock().unwrap_or_else(|e| e.into_inner());
         board
             .values()
-            .map(|peer| {
-                // Read `queued_replies` before `inflight` (pairs with the actor's
-                // decrement-inflight-then-decrement-queued Release order) so a concurrent
-                // handoff never briefly double-subtracts or over-counts.
-                let queued = peer.queued_replies.load(Acquire);
-                let inflight = peer.inflight.load(Acquire).saturating_sub(queued);
-                let data_processing = peer.processing.load(Acquire);
-                PeerStats {
-                    remote_public_key: peer.remote_public_key,
-                    inflight,
-                    data_processing,
-                }
+            .map(|peer| PeerStats {
+                remote_public_key: peer.remote_public_key,
+                inflight: peer.inflight(),
+                data_processing: peer.processing.load(Acquire),
             })
             .collect()
     }
@@ -710,14 +723,6 @@ struct Peer {
 }
 
 impl Peer {
-    /// Sets `inflight` and its mirror for [`Replicator::peer_stats`].
-    fn set_inflight(&mut self, inflight: usize) {
-        self.inflight = inflight;
-        self.stats
-            .inflight
-            .store(inflight, std::sync::atomic::Ordering::Release);
-    }
-
     fn is_active(&self, frozen: bool) -> bool {
         !(self.paused || self.removed || frozen)
     }
@@ -1236,7 +1241,13 @@ impl Actor {
             invalid_requests: 0,
         });
         self.if_available += 1;
-        tokio::spawn(forward(channel, id, self.tx.clone(), stats));
+        tokio::spawn(forward(
+            channel,
+            id,
+            self.tx.clone(),
+            stats,
+            self.board.clone(),
+        ));
         true
     }
 
@@ -1926,7 +1937,8 @@ impl Actor {
         let block = req.block.map(|b| b.index);
         let upgrade = req.upgrade.is_some();
         if let Some(p) = self.peer_mut(peer) {
-            p.set_inflight(p.inflight.saturating_sub(1));
+            p.inflight = p.inflight.saturating_sub(1);
+            p.stats.mark_resolved(rid);
         }
         self.request_done(core, rid, false);
         if let Some(i) = block {
@@ -1956,7 +1968,8 @@ impl Actor {
         req.cancelled = true;
         let peer = req.peer;
         if let Some(p) = self.peer_mut(peer) {
-            p.set_inflight(p.inflight.saturating_sub(1));
+            p.inflight = p.inflight.saturating_sub(1);
+            p.stats.mark_resolved(rid);
         }
         let req = self.request_done(core, rid, true)?;
         if let Some(q) = self.peer_mut(peer).and_then(|p| p.roundtrip_queue.as_mut()) {
@@ -2566,26 +2579,14 @@ impl Actor {
             .filter(|r| self.inflight.get(*r).is_some());
         let reorg = data.fork > core.fork();
         if rid.is_none() && !reorg {
-            if data.request > 0
-                && let Some(stats) = self.peer(id).map(|p| p.stats.clone())
-            {
-                reply_dequeued(&stats, 1);
-            }
             return; // no push mode
         }
         let mut req = None;
-        let has_request_id = data.request > 0;
         if let Some(rid) = rid {
             if self.inflight.get(rid).map(|r| r.peer) != Some(id) {
-                if let Some(stats) = self.peer(id).map(|p| p.stats.clone()) {
-                    reply_dequeued(&stats, 1);
-                }
                 return;
             }
             req = self.on_request_roundtrip(core, rid);
-        }
-        if has_request_id && let Some(stats) = self.peer(id).map(|p| p.stats.clone()) {
-            reply_dequeued(&stats, 1);
         }
         if reorg {
             if self.on_reorg_data(core, id, rid, &data).await.is_err() {
@@ -2654,8 +2655,6 @@ impl Actor {
 
     /// Answers to plain block requests, verified and stored in one commit.
     async fn on_data_batch(&mut self, core: &Core, items: Vec<(PeerId, Data)>) {
-        let batch_peer = items.first().map(|(id, _)| *id);
-        let batch_len = items.len();
         let mut ok = vec![];
         for (id, data) in items {
             let rid = data.request;
@@ -2668,9 +2667,6 @@ impl Actor {
             } else {
                 self.on_no_data_inner(core, id, Some(rid), req.as_ref(), 0);
             }
-        }
-        if let Some(stats) = batch_peer.and_then(|id| self.peer(id).map(|p| p.stats.clone())) {
-            reply_dequeued(&stats, batch_len);
         }
         let proofs: Vec<Data> = ok.iter().map(|x| x.3.clone()).collect();
         // `run` batches the answers of one peer only.
@@ -2788,18 +2784,10 @@ impl Actor {
             .then_some(m.request)
             .filter(|r| self.inflight.get(*r).is_some_and(|q| q.peer == id));
         let Some(rid) = rid else {
-            if m.request > 0
-                && let Some(stats) = self.peer(id).map(|p| p.stats.clone())
-            {
-                reply_dequeued(&stats, 1);
-            }
             self.update_all(core);
             return;
         };
         let req = self.on_request_roundtrip(core, rid);
-        if let Some(stats) = self.peer(id).map(|p| p.stats.clone()) {
-            reply_dequeued(&stats, 1);
-        }
         self.on_no_data_inner(core, id, Some(rid), req.as_ref(), m.reason);
     }
 
@@ -3297,7 +3285,8 @@ impl Actor {
         }
         let wire = self.inflight.get(rid).expect("added").wire(rid);
         if let Some(p) = self.peer_mut(peer) {
-            p.set_inflight(p.inflight + 1);
+            p.inflight += 1;
+            p.stats.mark_sent(rid);
             p.send(MSG_REQUEST, &wire);
         }
         Some(rid)
@@ -4013,9 +4002,44 @@ fn data_done(stats: &PeerCounters, n: usize) {
     atomic_saturating_sub(&stats.processing, n);
 }
 
-/// Releases `n` queued replies after the actor has accounted for their roundtrips in `inflight`.
-fn reply_dequeued(stats: &PeerCounters, n: usize) {
-    atomic_saturating_sub(&stats.queued_replies, n);
+/// Ensures every exit from [`forward`] (normal close, EOF, decode error, cancellation, or
+/// panic) removes this peer's counters from `board` and delivers [`Cmd::Closed`] exactly once.
+struct ForwardTeardown {
+    peer: PeerId,
+    tx: mpsc::UnboundedSender<Cmd>,
+    stats: Arc<PeerCounters>,
+    board: PeerBoard,
+    closed_sent: bool,
+}
+
+impl ForwardTeardown {
+    fn remove_from_board(&self) {
+        let mut board = self.board.lock().unwrap_or_else(|e| e.into_inner());
+        if board
+            .get(&self.peer)
+            .is_some_and(|entry| Arc::ptr_eq(entry, &self.stats))
+        {
+            board.remove(&self.peer);
+        }
+    }
+
+    fn send_closed(&mut self, remote: bool) {
+        if self.closed_sent {
+            return;
+        }
+        self.closed_sent = true;
+        self.remove_from_board();
+        let _ = self.tx.send(Cmd::Closed {
+            peer: self.peer,
+            remote,
+        });
+    }
+}
+
+impl Drop for ForwardTeardown {
+    fn drop(&mut self) {
+        self.send_closed(false);
+    }
 }
 
 /// Reads one channel and feeds decoded messages to the actor. A data message counts as in
@@ -4026,10 +4050,22 @@ async fn forward(
     peer: PeerId,
     tx: mpsc::UnboundedSender<Cmd>,
     stats: Arc<PeerCounters>,
+    board: PeerBoard,
 ) {
+    let mut teardown = ForwardTeardown {
+        peer,
+        tx: tx.clone(),
+        stats: stats.clone(),
+        board,
+        closed_sent: false,
+    };
     while let Some(ev) = channel.recv().await {
-        let cmd = match ev {
-            Event::Opened { handshake } => Cmd::Opened { peer, handshake },
+        match ev {
+            Event::Opened { handshake } => {
+                if tx.send(Cmd::Opened { peer, handshake }).is_err() {
+                    break;
+                }
+            }
             Event::Message(m) => match decode_wire(m.kind, m.data.clone()) {
                 Ok(Some(msg)) => {
                     if matches!(msg, Wire::Data(_)) {
@@ -4037,14 +4073,17 @@ async fn forward(
                             .processing
                             .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
                     }
-                    if matches!(&msg, Wire::Data(d) if d.request > 0)
-                        || matches!(&msg, Wire::NoData(m) if m.request > 0)
-                    {
-                        stats
-                            .queued_replies
-                            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                    let reply_rid = match &msg {
+                        Wire::Data(d) if d.request > 0 => Some(d.request),
+                        Wire::NoData(m) if m.request > 0 => Some(m.request),
+                        _ => None,
+                    };
+                    if let Some(rid) = reply_rid {
+                        stats.mark_resolved(rid);
                     }
-                    Cmd::Wire { peer, msg }
+                    if tx.send(Cmd::Wire { peer, msg }).is_err() {
+                        break;
+                    }
                 }
                 Ok(None) => continue,
                 Err(_) => {
@@ -4052,10 +4091,10 @@ async fn forward(
                     break;
                 }
             },
-            Event::Closed { remote } => Cmd::Closed { peer, remote },
-        };
-        if tx.send(cmd).is_err() {
-            break;
+            Event::Closed { remote } => {
+                teardown.send_closed(remote);
+                break;
+            }
         }
     }
 }
@@ -4922,6 +4961,214 @@ mod tests {
                 inflight: 0,
                 data_processing: 0,
             }]
+        );
+
+        a.destroy();
+        b.destroy();
+    }
+
+    #[tokio::test]
+    async fn peer_stats_late_reply_to_cancelled_request_preserves_live_inflight() {
+        let (_dir, core) = writer_core(42, &[b"hello", b"world"]).await;
+        let replicator = core.replicator();
+        let peer_key = [0x71; 32];
+        let ((ar, aw), (br, bw)) = protomux::memory::duplex(16);
+        let info_a = protomux::StreamInfo {
+            is_initiator: true,
+            handshake_hash: Some([12; 64]),
+            remote_public_key: Some(peer_key),
+        };
+        let info_b = protomux::StreamInfo {
+            is_initiator: false,
+            handshake_hash: Some([12; 64]),
+            remote_public_key: Some([0x72; 32]),
+        };
+        let a = Mux::new(ar, aw, info_a);
+        let b = Mux::new(br, bw, info_b);
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut actor = Actor::new(
+            Arc::downgrade(&core.inner),
+            *core.discovery_key(),
+            tx,
+            Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        );
+        let rep = Replicator {
+            tx: actor.tx.clone(),
+            dk: *core.discovery_key(),
+            finding: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            shared: replicator.shared.clone(),
+            board: actor.board.clone(),
+        };
+
+        assert!(actor.make_peer(&core, &a));
+        let remote_hs = encode(&Handshake {
+            seeks: true,
+            capability: crypto::replicate_capability(false, core.key(), &[12; 64]),
+        });
+        let remote = b
+            .open_channel(ChannelOptions {
+                id: Some(core.discovery_key()),
+                handshake: &remote_hs,
+                ..ChannelOptions::new(PROTOCOL)
+            })
+            .unwrap();
+
+        let opened = tokio::time::timeout(WAIT, rx.recv())
+            .await
+            .expect("opened timeout")
+            .expect("opened cmd");
+        actor.handle(&core, opened).await;
+
+        // Send two requests to peer 0; cancel rid1 (e.g. another peer served block 0) while
+        // rid2 remains genuinely unanswered.
+        let rid1 = actor.send_request(&core, block_req(0, 0)).expect("req 1");
+        let _rid2 = actor.send_request(&core, block_req(0, 1)).expect("req 2");
+        assert_eq!(rep.peer_stats()[0].inflight, 2);
+
+        actor.cancel_request(&core, rid1);
+        assert_eq!(rep.peer_stats()[0].inflight, 1);
+
+        // Peer sends a late Data reply for the already-cancelled rid1. While it sits queued
+        // in rx, rid2 is still unanswered, so peer_stats() MUST still report inflight == 1.
+        let late = Data {
+            request: rid1,
+            fork: 0,
+            block: Some(compact_encoding::hypercore::DataBlock {
+                index: 0,
+                value: Bytes::from_static(b"hello"),
+                nodes: vec![],
+            }),
+            ..Default::default()
+        };
+        remote.send(MSG_DATA, &late);
+        let queued_late = tokio::time::timeout(WAIT, rx.recv())
+            .await
+            .expect("late data timeout")
+            .expect("late data cmd");
+        assert_eq!(
+            rep.peer_stats(),
+            vec![PeerStats {
+                remote_public_key: Some(peer_key),
+                inflight: 1,
+                data_processing: 1,
+            }],
+            "late reply to cancelled request must not hide another unanswered inflight request"
+        );
+
+        // Once processed, data_processing returns to 0 and rid2 stays inflight == 1.
+        actor.handle(&core, queued_late).await;
+        assert_eq!(
+            rep.peer_stats(),
+            vec![PeerStats {
+                remote_public_key: Some(peer_key),
+                inflight: 1,
+                data_processing: 0,
+            }]
+        );
+
+        // Same check for a late NoData reply to a cancelled request.
+        remote.send(
+            MSG_NO_DATA,
+            &NoData {
+                request: rid1,
+                reason: 0,
+            },
+        );
+        let queued_late_nodata = tokio::time::timeout(WAIT, rx.recv())
+            .await
+            .expect("late nodata timeout")
+            .expect("late nodata cmd");
+        assert_eq!(
+            rep.peer_stats(),
+            vec![PeerStats {
+                remote_public_key: Some(peer_key),
+                inflight: 1,
+                data_processing: 0,
+            }],
+            "late NoData for cancelled request must not hide another unanswered inflight request"
+        );
+        actor.handle(&core, queued_late_nodata).await;
+        assert_eq!(rep.peer_stats()[0].inflight, 1);
+
+        a.destroy();
+        b.destroy();
+    }
+
+    #[tokio::test]
+    async fn peer_stats_removes_counters_on_reader_decode_error() {
+        let (_dir, core) = writer_core(43, &[b"block"]).await;
+        let replicator = core.replicator();
+        let peer_key = [0x81; 32];
+        let ((ar, aw), (br, bw)) = protomux::memory::duplex(16);
+        let info_a = protomux::StreamInfo {
+            is_initiator: true,
+            handshake_hash: Some([13; 64]),
+            remote_public_key: Some(peer_key),
+        };
+        let info_b = protomux::StreamInfo {
+            is_initiator: false,
+            handshake_hash: Some([13; 64]),
+            remote_public_key: Some([0x82; 32]),
+        };
+        let a = Mux::new(ar, aw, info_a);
+        let b = Mux::new(br, bw, info_b);
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut actor = Actor::new(
+            Arc::downgrade(&core.inner),
+            *core.discovery_key(),
+            tx,
+            Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        );
+        let rep = Replicator {
+            tx: actor.tx.clone(),
+            dk: *core.discovery_key(),
+            finding: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            shared: replicator.shared.clone(),
+            board: actor.board.clone(),
+        };
+
+        assert!(actor.make_peer(&core, &a));
+        let remote_hs = encode(&Handshake {
+            seeks: true,
+            capability: crypto::replicate_capability(false, core.key(), &[13; 64]),
+        });
+        let remote = b
+            .open_channel(ChannelOptions {
+                id: Some(core.discovery_key()),
+                handshake: &remote_hs,
+                ..ChannelOptions::new(PROTOCOL)
+            })
+            .unwrap();
+
+        let opened = tokio::time::timeout(WAIT, rx.recv())
+            .await
+            .expect("opened timeout")
+            .expect("opened cmd");
+        actor.handle(&core, opened).await;
+        assert_eq!(rep.peer_stats().len(), 1);
+
+        // Send a truncated/corrupt MSG_DATA frame so decode_wire returns Err in forward().
+        remote.send_raw(MSG_DATA, &[0xff, 0xff]);
+
+        // Reader must deliver Cmd::Closed on decode error instead of silently exiting.
+        let closed = tokio::time::timeout(Duration::from_millis(500), rx.recv())
+            .await
+            .expect("reader decode error must send Cmd::Closed without hanging")
+            .expect("closed cmd");
+        assert!(
+            matches!(closed, Cmd::Closed { peer: 0, .. }),
+            "expected Cmd::Closed for peer 0"
+        );
+        actor.handle(&core, closed).await;
+        assert!(
+            rep.peer_stats().is_empty(),
+            "peer counters must be removed after reader decode error"
+        );
+        assert!(
+            actor.board.lock().unwrap().is_empty(),
+            "board must drop counters on reader decode error"
         );
 
         a.destroy();
