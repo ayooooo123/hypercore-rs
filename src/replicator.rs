@@ -1097,7 +1097,12 @@ impl Actor {
                 self.on_upgrade(core);
                 muxes.iter().for_each(Mux::uncork);
             }
-            Cmd::Cleared { start, length } => self.on_have(core, start, length, true),
+            Cmd::Cleared { start, length } => {
+                self.on_have(core, start, length, true);
+                if !self.seeks.is_empty() {
+                    self.update_seeks(core);
+                }
+            }
             Cmd::Destroy => self.destroyed = true,
         }
     }
@@ -2653,15 +2658,19 @@ impl Actor {
                     return;
                 }
                 // A concurrent local `clear()` can delete a tree node we already held when
-                // computing `req.block.nodes` / `req.hash.nodes`. If the peer supplied the
-                // exact proof depth we asked for and verification stopped at that now-missing
-                // local anchor node, retry cleanly with updated proof requirements instead of
-                // reporting a peer verification error.
+                // computing `req.block.nodes` / `req.hash.nodes` (or a seek window). If the
+                // peer supplied the exact proof depth we asked for and verification stopped at
+                // that now-missing local anchor node, recompute any active seek windows and
+                // retry cleanly with updated proof requirements instead of reporting a peer
+                // verification error.
                 if let CoreError::Merkle(merkle::MerkleError::MissingNode(missing)) = &e
                     && req
                         .as_ref()
                         .is_some_and(|r| is_cleared_local_anchor(r, &data, *missing))
                 {
+                    if !self.seeks.is_empty() {
+                        self.update_seeks(core);
+                    }
                     self.on_no_data_inner(core, id, rid, req.as_ref(), 0);
                     return;
                 }
@@ -4160,21 +4169,18 @@ fn matching_request(req: &Req, data: &Data) -> bool {
     req.fork == data.fork
 }
 
-/// True when `data` supplied the exact proof node count we requested for a block or hash
-/// (either standalone or combined with an upgrade whose `start` is past the requested node)
-/// and verification stopped at the expected local anchor node (`missing`) that a concurrent
-/// local `clear()` deleted while the request was in flight.
+/// True when `data` supplied the exact proof depth we requested for a block or hash (standalone,
+/// combined with a seek proof, and/or combined with an upgrade whose `start` is past the
+/// requested node) and verification stopped at the expected local anchor node (`missing`) that a
+/// concurrent local `clear()` deleted while the request was in flight.
 fn is_cleared_local_anchor(req: &Req, data: &Data, missing: u64) -> bool {
-    if data.seek.is_some() {
-        return false;
-    }
     let (start_index, last_index, asked_nodes, provided_nodes) = match (&req.block, &data.block) {
         (Some(rb), Some(db)) if rb.index == db.index => {
             (2 * rb.index, rb.index, rb.nodes, db.nodes.len())
         }
         (None, None) => match (&req.hash, &data.hash) {
             (Some(rh), Some(dh)) if rh.index == dh.index => {
-                // Hash proofs include the target node itself plus `nodes` sibling nodes.
+                // Hash proofs include the target node itself plus sibling nodes.
                 (
                     rh.index,
                     flat_tree::right_span(rh.index) / 2,
@@ -4198,7 +4204,20 @@ fn is_cleared_local_anchor(req: &Req, data: &Data, missing: u64) -> bool {
     {
         return false;
     }
-    if asked_nodes > 64 || provided_nodes as u64 != asked_nodes {
+    // When a seek proof is attached, `block_and_seek_proof()` replaces one sibling along the
+    // `asked_nodes` ascent with `seek.nodes`, so `provided_nodes` is `asked_nodes - 1` (and
+    // `verify_tree_cached()` already authenticated `seek.nodes` into that sibling before
+    // reaching `missing`).
+    let seek_replaced_sibling = match (&req.seek, &data.seek) {
+        (Some(_), Some(s)) if !s.nodes.is_empty() => 1u64,
+        (_, None) => 0u64,
+        _ => return false,
+    };
+    let expected_nodes = match asked_nodes.checked_sub(seek_replaced_sibling) {
+        Some(n) => n,
+        None => return false,
+    };
+    if asked_nodes > 64 || provided_nodes as u64 != expected_nodes {
         return false;
     }
     let mut ite = flat_tree::Iter::new(start_index);
@@ -5908,6 +5927,393 @@ mod tests {
         assert!(
             saw_verify_err,
             "genuinely incomplete combined block+upgrade proof must still emit CoreEvent::VerificationError"
+        );
+
+        a.destroy();
+    }
+
+    #[tokio::test]
+    async fn concurrent_clear_during_hash_seek_recomputes_window_and_succeeds() {
+        // 4-block writer; reader starts synced at length 4 holding only block 2.
+        // Local storage has tree nodes {4, 6, 5, 1} (and root 3) so seeking byte 1 (inside
+        // block 0) initially yields Need { start: 0, end: 2 } and asks for a hash proof with
+        // `nodes = 1` (anchor node 1). Clearing block 2 before the reply arrives deletes
+        // node 1 -> MissingNode(1). On retry, the actor MUST recompute the seek window to
+        // [0, 4) (`nodes = 2`, anchor root 3) so the retry succeeds instead of looping on
+        // `nodes = 1` forever.
+        let (_wdir, writer) = writer_core(51, &[b"aaaa", b"bbbb", b"cccc", b"dddd"]).await;
+        let rdir = tempfile::tempdir().unwrap();
+        let rstore = crate::storage::Store::open(rdir.path()).unwrap();
+        let reader = Core::open(
+            &rstore,
+            crate::CoreOptions {
+                key: Some(*writer.key()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let p2 = writer
+            .proof_for(
+                &ProofRequest {
+                    block: Some(RequestBlock { index: 2, nodes: 2 }),
+                    upgrade: Some(RequestUpgrade {
+                        start: 0,
+                        length: 4,
+                    }),
+                    ..Default::default()
+                },
+                true,
+            )
+            .unwrap();
+        reader.verify(p2, None).await.unwrap();
+        assert!(reader.has(2) && !reader.has(0) && !reader.has(1));
+
+        // Initial local seek for byte 1 needs subtree [0, 2).
+        let init_need = {
+            let st = reader.state();
+            merkle::seek(&st.tree, reader.storage(), 1, 0).unwrap()
+        };
+        assert_eq!(init_need, Some(merkle::Seek::Need { start: 0, end: 2 }));
+
+        let mut events = reader.events();
+        let (mut actor, _rx) = test_actor(&reader);
+        let peer_key = [0xa4; 32];
+        let (id, a, mut remote) = add_peer(&mut actor, &reader, peer_key);
+        // Disable peer seek support so the reply is a hash-only seek proof (no `data.seek`).
+        actor.peer_mut(id).unwrap().remote_supports_seeks = false;
+        actor.handle(&reader, sync(id, 0, 4)).await;
+        actor
+            .handle(
+                &reader,
+                Cmd::Wire {
+                    peer: id,
+                    msg: Wire::Range(Range {
+                        drop: false,
+                        start: 0,
+                        length: 4,
+                    }),
+                },
+            )
+            .await;
+
+        let (reply_tx, mut reply_rx) = oneshot::channel();
+        actor
+            .handle(
+                &reader,
+                Cmd::Seek {
+                    bytes: 1,
+                    padding: 0,
+                    start: 0,
+                    end: 2,
+                    waiter: 30,
+                    reply: reply_tx,
+                },
+            )
+            .await;
+        assert!(
+            !actor.seeks.is_empty() && !actor.seeks[0].inflight.is_empty(),
+            "seek must have dispatched a request: seeks={:?}",
+            actor
+                .seeks
+                .iter()
+                .map(|s| (s.start, s.end, s.inflight.len()))
+                .collect::<Vec<_>>()
+        );
+
+        let raw1 = next_message(&mut remote, MSG_REQUEST).await;
+        let req1: Request = decode(raw1).unwrap();
+        assert_eq!(req1.hash.unwrap().nodes, 1);
+        assert!(req1.seek.is_none());
+
+        // Peer answers req1 honestly with the requested 1-node hash proof.
+        let mut answer1 = writer
+            .proof_for(
+                &ProofRequest {
+                    hash: req1.hash,
+                    ..Default::default()
+                },
+                false,
+            )
+            .unwrap();
+        answer1.request = req1.id;
+
+        // Concurrently, local clear(2, 3) deletes block 2 and sibling subtree node 1.
+        reader.clear(2, 3).await.unwrap();
+        assert!(
+            crate::merkle::NodeStore::node(reader.storage(), 1)
+                .unwrap()
+                .is_none(),
+            "clear(2, 3) must remove local verification node 1"
+        );
+
+        // Deliver the valid reply: hits MissingNode(1).
+        actor
+            .handle(
+                &reader,
+                Cmd::Wire {
+                    peer: id,
+                    msg: Wire::Data(Box::new(answer1)),
+                },
+            )
+            .await;
+
+        assert!(
+            !actor.peer(id).unwrap().paused,
+            "peer must not be paused when local clear removed hash-seek anchor node"
+        );
+        while let Ok(ev) = events.try_recv() {
+            assert!(
+                !matches!(ev, CoreEvent::VerificationError { .. }),
+                "concurrent local clear during hash-seek verify must not emit VerificationError, got: {ev:?}"
+            );
+        }
+
+        // Retry MUST have recomputed the seek window to [0, 4) -> `nodes == 2`, NOT looped on `nodes == 1`!
+        let raw2 = next_message(&mut remote, MSG_REQUEST).await;
+        let req2: Request = decode(raw2).unwrap();
+        assert_eq!(
+            req2.hash.unwrap().nodes,
+            2,
+            "retry after cleared seek anchor must recompute seek window and ask for depth 2"
+        );
+
+        // Answer req2 (and at most one follow-up sub-tree step if req2 randomly picked a
+        // block in [2, 4) before drilling into [0, 2)) and confirm the seek resolves cleanly!
+        let mut pending_req = req2;
+        for _ in 0..4 {
+            let mut answer = writer
+                .proof_for(
+                    &ProofRequest {
+                        hash: pending_req.hash,
+                        ..Default::default()
+                    },
+                    false,
+                )
+                .unwrap();
+            answer.request = pending_req.id;
+            actor
+                .handle(
+                    &reader,
+                    Cmd::Wire {
+                        peer: id,
+                        msg: Wire::Data(Box::new(answer)),
+                    },
+                )
+                .await;
+            if let Ok(res) = reply_rx.try_recv() {
+                assert!(res.unwrap(), "seek must resolve to found=true");
+                a.destroy();
+                return;
+            }
+            let raw_next = next_message(&mut remote, MSG_REQUEST).await;
+            pending_req = decode(raw_next).unwrap();
+        }
+        panic!("seek did not resolve within 4 hash proof steps");
+    }
+
+    #[tokio::test]
+    async fn concurrent_clear_during_hash_and_seek_verify_retries_while_forged_proof_emits() {
+        // 8-block writer; reader starts synced at length 8 holding only block 4.
+        // Local storage has node 3 (parent of [0..4)) as sibling of node 11 ([4..8)).
+        // Seeking byte 1 (inside block 0) needs subtree [0, 4) (`nodes = 2`, anchor node 3).
+        // With `remote_supports_seeks = true`, asking for block 2 or 3's hash produces a
+        // combined `hash` + `seek` reply (where `data.seek` replaces the sibling subtree
+        // containing block 0 inside node 3). Clearing block 4 before the reply arrives deletes
+        // node 3 -> MissingNode(3).
+        let (_wdir, writer) = writer_core(
+            52,
+            &[
+                b"b000", b"b001", b"b002", b"b003", b"b004", b"b005", b"b006", b"b007",
+            ],
+        )
+        .await;
+        let rdir = tempfile::tempdir().unwrap();
+        let rstore = crate::storage::Store::open(rdir.path()).unwrap();
+        let reader = Core::open(
+            &rstore,
+            crate::CoreOptions {
+                key: Some(*writer.key()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let p4 = writer
+            .proof_for(
+                &ProofRequest {
+                    block: Some(RequestBlock { index: 4, nodes: 3 }),
+                    upgrade: Some(RequestUpgrade {
+                        start: 0,
+                        length: 8,
+                    }),
+                    ..Default::default()
+                },
+                true,
+            )
+            .unwrap();
+        reader.verify(p4, None).await.unwrap();
+        assert!(reader.has(4) && !reader.has(0) && !reader.has(3));
+
+        let init_need = {
+            let st = reader.state();
+            merkle::seek(&st.tree, reader.storage(), 1, 0).unwrap()
+        };
+        assert_eq!(init_need, Some(merkle::Seek::Need { start: 0, end: 4 }));
+
+        let mut events = reader.events();
+        let (mut actor, _rx) = test_actor(&reader);
+        let peer_key = [0xa5; 32];
+        let (id, a, mut remote) = add_peer(&mut actor, &reader, peer_key);
+        actor.peer_mut(id).unwrap().remote_supports_seeks = true;
+        actor.handle(&reader, sync(id, 0, 8)).await;
+        // Advertise only block 3 in [0, 4) so the seek deterministically requests hash(index=6,
+        // nodes=2) + seek(bytes=1), which ALWAYS includes explicit `data.seek` (replacing
+        // sibling node 1 with seek nodes [0, 2]).
+        actor
+            .handle(
+                &reader,
+                Cmd::Wire {
+                    peer: id,
+                    msg: Wire::Range(Range {
+                        drop: false,
+                        start: 3,
+                        length: 1,
+                    }),
+                },
+            )
+            .await;
+
+        let (reply_tx, _reply_rx) = oneshot::channel();
+        actor
+            .handle(
+                &reader,
+                Cmd::Seek {
+                    bytes: 1,
+                    padding: 0,
+                    start: 0,
+                    end: 4,
+                    waiter: 31,
+                    reply: reply_tx,
+                },
+            )
+            .await;
+        assert!(
+            !actor.seeks.is_empty() && !actor.seeks[0].inflight.is_empty(),
+            "seek must have dispatched a request: seeks={:?}",
+            actor
+                .seeks
+                .iter()
+                .map(|s| (s.start, s.end, s.inflight.len()))
+                .collect::<Vec<_>>()
+        );
+
+        let raw1 = next_message(&mut remote, MSG_REQUEST).await;
+        let req1: Request = decode(raw1).unwrap();
+        assert_eq!(req1.hash, Some(RequestBlock { index: 6, nodes: 2 }));
+        assert_eq!(
+            req1.seek,
+            Some(RequestSeek {
+                bytes: 1,
+                padding: 0,
+            })
+        );
+
+        let mut valid_reply = writer
+            .proof_for(
+                &ProofRequest {
+                    hash: req1.hash,
+                    seek: req1.seek,
+                    ..Default::default()
+                },
+                false,
+            )
+            .unwrap();
+        valid_reply.request = req1.id;
+        assert!(
+            valid_reply
+                .seek
+                .as_ref()
+                .is_some_and(|s| !s.nodes.is_empty()),
+            "expected explicit non-empty seek proof in combined hash+seek reply"
+        );
+
+        // Concurrently clear block 4, deleting anchor node 3.
+        reader.clear(4, 5).await.unwrap();
+        assert!(
+            crate::merkle::NodeStore::node(reader.storage(), 3)
+                .unwrap()
+                .is_none(),
+            "clear(4, 5) must remove local verification node 3"
+        );
+
+        // Deliver valid combined hash+seek reply: hits MissingNode(3).
+        actor
+            .handle(
+                &reader,
+                Cmd::Wire {
+                    peer: id,
+                    msg: Wire::Data(Box::new(valid_reply)),
+                },
+            )
+            .await;
+
+        assert!(
+            !actor.peer(id).unwrap().paused,
+            "peer must not be paused when local clear removed anchor node for combined hash+seek proof"
+        );
+        while let Ok(ev) = events.try_recv() {
+            assert!(
+                !matches!(ev, CoreEvent::VerificationError { .. }),
+                "concurrent local clear during combined hash+seek verify must not emit VerificationError, got: {ev:?}"
+            );
+        }
+
+        // Retry MUST recompute the seek window to [0, 8) -> `nodes == 3`.
+        let raw2 = next_message(&mut remote, MSG_REQUEST).await;
+        let req2: Request = decode(raw2).unwrap();
+        assert_eq!(req2.hash, Some(RequestBlock { index: 6, nodes: 3 }));
+        assert!(req2.seek.is_some());
+
+        // Now deliver a genuinely incomplete combined hash+seek proof (only depth 2 when req2
+        // asked for depth 3): MUST still emit VerificationError and pause the peer!
+        let mut forged_reply = writer
+            .proof_for(
+                &ProofRequest {
+                    hash: Some(RequestBlock { index: 6, nodes: 2 }),
+                    seek: req2.seek,
+                    ..Default::default()
+                },
+                false,
+            )
+            .unwrap();
+        forged_reply.request = req2.id;
+        assert!(forged_reply.seek.is_some());
+        actor
+            .handle(
+                &reader,
+                Cmd::Wire {
+                    peer: id,
+                    msg: Wire::Data(Box::new(forged_reply)),
+                },
+            )
+            .await;
+
+        assert!(
+            actor.peer(id).unwrap().paused,
+            "peer sending incomplete combined hash+seek proof must still be paused"
+        );
+        let mut saw_verify_err = false;
+        while let Ok(ev) = events.try_recv() {
+            if let CoreEvent::VerificationError { from, message } = ev {
+                assert_eq!(from, Some(peer_key));
+                assert!(!message.is_empty());
+                saw_verify_err = true;
+            }
+        }
+        assert!(
+            saw_verify_err,
+            "genuinely incomplete combined hash+seek proof must still emit CoreEvent::VerificationError"
         );
 
         a.destroy();
