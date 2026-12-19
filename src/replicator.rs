@@ -2589,8 +2589,15 @@ impl Actor {
             req = self.on_request_roundtrip(core, rid);
         }
         if reorg {
-            if self.on_reorg_data(core, id, rid, &data).await.is_err() {
+            if let Err(e) = self.on_reorg_data(core, id, rid, &data).await {
                 self.unmark_block_request(core, req.as_ref(), &data);
+                if !matches!(e, CoreError::Storage(_)) {
+                    let from = self.peer(id).and_then(|p| p.remote_public_key);
+                    core.emit(CoreEvent::VerificationError {
+                        from,
+                        message: e.to_string(),
+                    });
+                }
                 if let Some(p) = self.peer_mut(id) {
                     p.paused = true;
                 }
@@ -2626,11 +2633,6 @@ impl Actor {
             Ok(None) => self.on_no_data_inner(core, id, rid, req.as_ref(), 0),
             Err(e) => {
                 self.unmark_block_request(core, req.as_ref(), &data);
-                let from = self.peer(id).and_then(|p| p.remote_public_key);
-                core.emit(CoreEvent::VerificationError {
-                    from,
-                    message: e.to_string(),
-                });
                 // JS `WRITE_FAILED`: a local storage fault is not the peer's; stop pulling.
                 if matches!(e, CoreError::Storage(_)) {
                     if let Some(p) = self.peer_mut(id) {
@@ -2638,6 +2640,11 @@ impl Actor {
                     }
                     return;
                 }
+                let from = self.peer(id).and_then(|p| p.remote_public_key);
+                core.emit(CoreEvent::VerificationError {
+                    from,
+                    message: e.to_string(),
+                });
                 let invalid_op = matches!(
                     e,
                     CoreError::Merkle(merkle::MerkleError::InvalidOperation(_))
@@ -5173,5 +5180,87 @@ mod tests {
 
         a.destroy();
         b.destroy();
+    }
+
+    #[tokio::test]
+    async fn storage_write_error_does_not_emit_verification_error() {
+        let (_dir, core) = writer_core(44, &[b"block"]).await;
+        let mut events = core.events();
+        let (mut actor, _rx) = test_actor(&core);
+        let peer_key = [0x91; 32];
+        let (id, a, _remote) = add_peer(&mut actor, &core, peer_key);
+
+        actor.after_verify(
+            &core,
+            id,
+            None,
+            None,
+            Data::default(),
+            Err(CoreError::Storage(crate::storage::StorageError::Rocks(
+                "disk full".into(),
+            ))),
+        );
+
+        assert!(
+            actor.peer(id).unwrap().paused,
+            "peer must pause on local storage failure"
+        );
+        while let Ok(ev) = events.try_recv() {
+            assert!(
+                !matches!(ev, CoreEvent::VerificationError { .. }),
+                "local storage failure must not emit VerificationError, got: {ev:?}"
+            );
+        }
+        a.destroy();
+    }
+
+    #[tokio::test]
+    async fn invalid_fork_proof_emits_verification_error() {
+        let (_dir, core) = writer_core(45, &[b"block"]).await;
+        let mut events = core.events();
+        let (mut actor, _rx) = test_actor(&core);
+        let peer_key = [0x92; 32];
+        let (id, a, _remote) = add_peer(&mut actor, &core, peer_key);
+
+        // Forge a higher-fork upgrade proof with an invalid signature so verify_reorg fails.
+        let bad_reorg = Data {
+            request: 0,
+            fork: core.fork() + 1,
+            upgrade: Some(compact_encoding::hypercore::DataUpgrade {
+                start: 0,
+                length: 1,
+                nodes: vec![],
+                additional_nodes: vec![],
+                signature: Some(Bytes::from_static(&[0u8; 64])),
+            }),
+            ..Default::default()
+        };
+        actor
+            .handle(
+                &core,
+                Cmd::Wire {
+                    peer: id,
+                    msg: Wire::Data(Box::new(bad_reorg)),
+                },
+            )
+            .await;
+
+        assert!(
+            actor.peer(id).unwrap().paused,
+            "peer must pause on invalid fork proof"
+        );
+        let mut saw_verify_err = false;
+        while let Ok(ev) = events.try_recv() {
+            if let CoreEvent::VerificationError { from, message } = ev {
+                assert_eq!(from, Some(peer_key));
+                assert!(!message.is_empty());
+                saw_verify_err = true;
+            }
+        }
+        assert!(
+            saw_verify_err,
+            "invalid fork proof must emit CoreEvent::VerificationError"
+        );
+        a.destroy();
     }
 }
