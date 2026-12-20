@@ -6501,4 +6501,164 @@ mod tests {
 
         a.destroy();
     }
+
+    #[tokio::test]
+    async fn transient_local_read_error_schedules_other_eligible_peer() {
+        // Two idle peers both have block 0. When the first peer's reply hits an injected
+        // transient local Merkle read error, that peer is paused without VerificationError,
+        // and the actor MUST immediately schedule the other eligible peer so the waiter
+        // completes with block 0 instead of stalling indefinitely.
+        let (_wdir, writer) = writer_core(54, &[b"b0", b"b1", b"b2", b"b3"]).await;
+        let rdir = tempfile::tempdir().unwrap();
+        let rstore = crate::storage::Store::open(rdir.path()).unwrap();
+        let reader = Core::open(
+            &rstore,
+            crate::CoreOptions {
+                key: Some(*writer.key()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let upgrade_proof = writer
+            .proof_for(
+                &ProofRequest {
+                    upgrade: Some(RequestUpgrade {
+                        start: 0,
+                        length: 4,
+                    }),
+                    ..Default::default()
+                },
+                true,
+            )
+            .unwrap();
+        reader.verify(upgrade_proof, None).await.unwrap();
+        assert_eq!(reader.length(), 4);
+
+        let mut events = reader.events();
+        let (mut actor, _rx) = test_actor(&reader);
+        let (p0, a0, mut r0) = add_peer(&mut actor, &reader, [0xa7; 32]);
+        let (p1, a1, mut r1) = add_peer(&mut actor, &reader, [0xa8; 32]);
+        for id in [p0, p1] {
+            actor.handle(&reader, sync(id, 0, 4)).await;
+        }
+        // Announce block 0 on p0 first so the initial request goes deterministically to p0
+        // without hotswapping to p1; then announce block 0 on p1 (p1 has no inflight request
+        // yet and is eligible once p0's request fails).
+        actor
+            .handle(
+                &reader,
+                Cmd::Wire {
+                    peer: p0,
+                    msg: Wire::Range(Range {
+                        drop: false,
+                        start: 0,
+                        length: 4,
+                    }),
+                },
+            )
+            .await;
+
+        let (reply0, mut rx0) = oneshot::channel();
+        actor.add_block(&reader, 0, 50, reply0);
+        let raw_p0 = next_message(&mut r0, MSG_REQUEST).await;
+        let req_p0: Request = decode(raw_p0).unwrap();
+        assert_eq!(req_p0.block.unwrap().index, 0);
+
+        // Now p1 becomes eligible for block 0 while p0's request is in flight.
+        // Prevent hotswap from immediately duplicating block 0 onto p1 before the error.
+        let b0 = actor.blocks.get_mut(&0).unwrap();
+        if let Some(h) = b0.hotswap.take() {
+            actor.hotswap_remove_at(h);
+        }
+        actor
+            .handle(
+                &reader,
+                Cmd::Wire {
+                    peer: p1,
+                    msg: Wire::Range(Range {
+                        drop: false,
+                        start: 0,
+                        length: 4,
+                    }),
+                },
+            )
+            .await;
+        assert_eq!(
+            actor.blocks.get(&0).unwrap().inflight,
+            vec![req_p0.id],
+            "only p0 should have block 0 in flight before the transient local error"
+        );
+
+        // Deliver an injected transient local Merkle read error for p0's reply.
+        let req_a = actor.on_request_roundtrip(&reader, req_p0.id).unwrap();
+        actor.after_verify(
+            &reader,
+            p0,
+            Some(req_p0.id),
+            Some(req_a),
+            Data::default(),
+            Err(CoreError::Merkle(merkle::MerkleError::Storage(
+                "transient local tree read error".into(),
+            ))),
+        );
+
+        assert!(
+            actor.peer(p0).unwrap().paused,
+            "p0 must be paused after a local storage error"
+        );
+        while let Ok(ev) = events.try_recv() {
+            assert!(
+                !matches!(ev, CoreEvent::VerificationError { .. }),
+                "local storage error must not emit VerificationError, got: {ev:?}"
+            );
+        }
+
+        // The other eligible peer (p1) MUST immediately be scheduled for block 0!
+        let inflight_after = &actor.blocks.get(&0).unwrap().inflight;
+        assert_eq!(
+            inflight_after.len(),
+            1,
+            "other eligible peer p1 must be scheduled immediately after transient local error on p0"
+        );
+        assert_eq!(
+            actor.inflight.get(inflight_after[0]).unwrap().peer,
+            p1,
+            "rescheduled block 0 request must target eligible peer p1"
+        );
+        let raw_p1 = next_message(&mut r1, MSG_REQUEST).await;
+        let req_p1: Request = decode(raw_p1).unwrap();
+        assert_eq!(req_p1.block.unwrap().index, 0);
+
+        // p1 serves block 0 and the waiter receives the block.
+        let mut answer = writer
+            .proof_for(
+                &ProofRequest {
+                    block: req_p1.block,
+                    ..Default::default()
+                },
+                false,
+            )
+            .unwrap();
+        answer.request = req_p1.id;
+        answer.block.as_mut().unwrap().value = Bytes::from_static(b"b0");
+        actor
+            .handle(
+                &reader,
+                Cmd::Wire {
+                    peer: p1,
+                    msg: Wire::Data(Box::new(answer)),
+                },
+            )
+            .await;
+
+        let got = rx0
+            .try_recv()
+            .expect("waiter must receive block 0 from p1")
+            .unwrap();
+        assert_eq!(got, Bytes::from_static(b"b0"));
+
+        a0.destroy();
+        a1.destroy();
+    }
 }
