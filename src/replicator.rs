@@ -51,6 +51,9 @@ const NOT_AVAILABLE: u64 = 1;
 const INVALID_REQUEST: u64 = 2;
 const MAX_INVALID_REQUESTS: u64 = 64;
 const MAX_BACKOFFS: u64 = MAX_INVALID_REQUESTS / 2;
+/// Maximum consecutive local storage errors on the same pending request before failing its
+/// waiters with the storage error instead of retrying forever.
+const MAX_LOCAL_STORAGE_ERRORS: u8 = 3;
 const PAGE_BITS: u64 = 32768;
 /// Requests one peer may have parked or in progress (JS: unbounded); JS's largest
 /// inflight window. More are answered `noData{INVALID_REQUEST}` and count as invalid.
@@ -628,6 +631,7 @@ struct BlockReq {
     inflight: Vec<ReqId>,
     queued: bool,
     hotswap: Option<(usize, usize)>,
+    local_storage_errors: u8,
     waiters: Vec<(WaiterId, oneshot::Sender<Result<Bytes, CoreError>>)>,
 }
 
@@ -635,6 +639,7 @@ struct UpgradeReq {
     fork: u64,
     length: u64,
     inflight: Vec<ReqId>,
+    local_storage_errors: u8,
     waiters: Vec<(WaiterId, BoolReply)>,
 }
 
@@ -645,6 +650,7 @@ struct SeekReq {
     start: u64,
     end: u64,
     inflight: Vec<ReqId>,
+    local_storage_errors: u8,
     waiters: Vec<(WaiterId, BoolReply)>,
 }
 
@@ -1072,6 +1078,7 @@ impl Actor {
                     start,
                     end,
                     inflight: vec![],
+                    local_storage_errors: 0,
                     waiters: vec![(waiter, reply)],
                 });
                 self.update_all(core);
@@ -1671,6 +1678,7 @@ impl Actor {
             inflight: vec![],
             queued: false,
             hotswap: None,
+            local_storage_errors: 0,
             waiters: vec![],
         });
         b.waiters.push((waiter, reply));
@@ -1730,6 +1738,7 @@ impl Actor {
             fork,
             length,
             inflight: vec![],
+            local_storage_errors: 0,
             waiters: vec![],
         })
     }
@@ -2600,13 +2609,15 @@ impl Actor {
         if reorg {
             if let Err(e) = self.on_reorg_data(core, id, rid, &data).await {
                 self.unmark_block_request(core, req.as_ref(), &data);
-                if !e.is_local_storage_error() {
-                    let from = self.peer(id).and_then(|p| p.remote_public_key);
-                    core.emit(CoreEvent::VerificationError {
-                        from,
-                        message: e.to_string(),
-                    });
+                if e.is_local_storage_error() {
+                    self.on_local_storage_error(core, id, rid, req.as_ref(), e);
+                    return;
                 }
+                let from = self.peer(id).and_then(|p| p.remote_public_key);
+                core.emit(CoreEvent::VerificationError {
+                    from,
+                    message: e.to_string(),
+                });
                 if let Some(p) = self.peer_mut(id) {
                     p.paused = true;
                 }
@@ -2643,15 +2654,12 @@ impl Actor {
             Ok(None) => self.on_no_data_inner(core, id, rid, req.as_ref(), 0),
             Err(e) => {
                 self.unmark_block_request(core, req.as_ref(), &data);
-                // JS `WRITE_FAILED`: a local storage fault is not the peer's; pause this peer
-                // without emitting VerificationError or conflict-probing it, then clear tracking
-                // and schedule any remaining eligible peers so a transient local read error
-                // does not strand the waiter.
+                // A local storage fault is not the peer's: do NOT pause the peer, do NOT emit
+                // VerificationError, and do NOT send a conflict probe. Clear request tracking,
+                // requeue/reschedule up to `MAX_LOCAL_STORAGE_ERRORS`, and fail the waiting
+                // request with the local storage error once the bound is reached.
                 if e.is_local_storage_error() {
-                    if let Some(p) = self.peer_mut(id) {
-                        p.paused = true;
-                    }
-                    self.on_no_data_inner(core, id, rid, req.as_ref(), 0);
+                    self.on_local_storage_error(core, id, rid, req.as_ref(), e);
                     return;
                 }
                 // A concurrent local `clear()` can delete a tree node we already held when
@@ -2716,6 +2724,80 @@ impl Actor {
         for ((id, rid, req, data), r) in ok.into_iter().zip(results) {
             self.after_verify(core, id, Some(rid), req, data, r);
         }
+    }
+
+    /// Handles a local storage I/O or read-only error during reply verification/commit.
+    /// The peer is NOT paused (it is healthy and must continue serving/downloading). Each
+    /// pending block/seek/upgrade tracks consecutive local storage errors and fails its
+    /// waiters with the storage error at [`MAX_LOCAL_STORAGE_ERRORS`] to prevent endless loops.
+    fn on_local_storage_error(
+        &mut self,
+        core: &Core,
+        id: PeerId,
+        rid: Option<ReqId>,
+        req: Option<&Req>,
+        err: CoreError,
+    ) {
+        if let Some(rid) = rid {
+            if let Some(req) = req {
+                if let Some(b) = req.block
+                    && let Some(entry) = self.blocks.get_mut(&b.index)
+                {
+                    entry.local_storage_errors = entry.local_storage_errors.saturating_add(1);
+                    if entry.local_storage_errors >= MAX_LOCAL_STORAGE_ERRORS {
+                        if let Some(mut failed) = self.blocks.remove(&b.index) {
+                            remove_id(&mut failed.inflight, rid);
+                            self.remove_hotswap(&failed);
+                            for (_, w) in failed.waiters {
+                                let _ = w.send(Err(err.clone_local_storage_error()));
+                            }
+                            for other_rid in failed.inflight {
+                                self.cancel_request(core, other_rid);
+                            }
+                            self.drop_handle_wants(core, Handle::Block(b.index));
+                        }
+                        self.unmark_inflight(core, b.index);
+                    }
+                }
+                if req.upgrade.is_some()
+                    && let Some(u) = self.upgrade.as_mut()
+                {
+                    u.local_storage_errors = u.local_storage_errors.saturating_add(1);
+                    if u.local_storage_errors >= MAX_LOCAL_STORAGE_ERRORS
+                        && let Some(mut failed) = self.upgrade.take()
+                    {
+                        remove_id(&mut failed.inflight, rid);
+                        for (_, w) in failed.waiters {
+                            let _ = w.send(Err(err.clone_local_storage_error()));
+                        }
+                        for other_rid in failed.inflight {
+                            self.cancel_request(core, other_rid);
+                        }
+                    }
+                }
+            }
+            let mut si = 0;
+            while si < self.seeks.len() {
+                if self.seeks[si].inflight.contains(&rid) {
+                    self.seeks[si].local_storage_errors =
+                        self.seeks[si].local_storage_errors.saturating_add(1);
+                    if self.seeks[si].local_storage_errors >= MAX_LOCAL_STORAGE_ERRORS {
+                        let mut failed = self.seeks.swap_remove(si);
+                        remove_id(&mut failed.inflight, rid);
+                        self.drop_handle_wants(core, Handle::Seek(failed.id));
+                        for (_, w) in failed.waiters {
+                            let _ = w.send(Err(err.clone_local_storage_error()));
+                        }
+                        for other_rid in failed.inflight {
+                            self.cancel_request(core, other_rid);
+                        }
+                        continue;
+                    }
+                }
+                si += 1;
+            }
+        }
+        self.on_no_data_inner(core, id, rid, req, 0);
     }
 
     fn unmark_block_request(&mut self, core: &Core, req: Option<&Req>, data: &Data) {
@@ -2788,7 +2870,9 @@ impl Actor {
         }
         if let Some(rid) = rid {
             for s in &mut self.seeks {
-                remove_id(&mut s.inflight, rid);
+                if remove_id(&mut s.inflight, rid) {
+                    s.local_storage_errors = 0;
+                }
             }
             for f in &mut self.reorgs {
                 remove_id(&mut f.inflight, rid);
@@ -3507,6 +3591,7 @@ impl Actor {
                 inflight: vec![],
                 queued: false,
                 hotswap: None,
+                local_storage_errors: 0,
                 waiters: vec![],
             });
             // No progress unless a request went out: the caller moves on instead of
@@ -3541,6 +3626,7 @@ impl Actor {
             inflight: vec![],
             queued: false,
             hotswap: None,
+            local_storage_errors: 0,
             waiters: vec![],
         });
         if !b.inflight.is_empty() {
@@ -5301,8 +5387,8 @@ mod tests {
         );
 
         assert!(
-            actor.peer(id).unwrap().paused,
-            "peer must pause on local storage failure"
+            !actor.peer(id).unwrap().paused,
+            "peer must NOT pause on local storage failure"
         );
         while let Ok(ev) = events.try_recv() {
             assert!(
@@ -5383,8 +5469,8 @@ mod tests {
         );
 
         assert!(
-            actor.peer(id).unwrap().paused,
-            "peer must pause on local tree-read storage failure"
+            !actor.peer(id).unwrap().paused,
+            "peer must NOT pause on local tree-read storage failure"
         );
         while let Ok(ev) = events.try_recv() {
             assert!(
@@ -5532,8 +5618,10 @@ mod tests {
 
         let req_a = actor.on_request_roundtrip(&reader, rid_a).unwrap();
 
-        // Simulate a local tree-read storage error while verifying rid_a.
-        // This pauses `peer_a` and MUST clear `rid_a` from `blocks[0].inflight`.
+        // Pause `peer_a` before injecting the error so `after_verify` clears `rid_a` from
+        // `blocks[0].inflight` without immediately reusing `rid_a` on `peer_a`, letting us
+        // deterministically reuse `rid_a` for block 1 on `peer_b` below.
+        actor.peer_mut(peer_a).unwrap().paused = true;
         actor.after_verify(
             &reader,
             peer_a,
@@ -5558,6 +5646,7 @@ mod tests {
                 inflight: vec![],
                 queued: false,
                 hotswap: None,
+                local_storage_errors: 0,
             },
         );
         let req_b = actor.make_request(&reader, peer_b, false, 1, 2).unwrap();
@@ -6601,8 +6690,8 @@ mod tests {
         );
 
         assert!(
-            actor.peer(p0).unwrap().paused,
-            "p0 must be paused after a local storage error"
+            !actor.peer(p0).unwrap().paused,
+            "p0 must remain unpaused after a local storage error"
         );
         while let Ok(ev) = events.try_recv() {
             assert!(
@@ -6611,19 +6700,77 @@ mod tests {
             );
         }
 
-        // The other eligible peer (p1) MUST immediately be scheduled for block 0!
-        let inflight_after = &actor.blocks.get(&0).unwrap().inflight;
+        // Block 0 MUST immediately be rescheduled onto one of the unpaused eligible peers.
+        let inflight_after = actor.blocks.get(&0).unwrap().inflight.clone();
         assert_eq!(
             inflight_after.len(),
             1,
-            "other eligible peer p1 must be scheduled immediately after transient local error on p0"
+            "an eligible peer must be scheduled immediately after transient local error on p0"
         );
-        assert_eq!(
-            actor.inflight.get(inflight_after[0]).unwrap().peer,
-            p1,
-            "rescheduled block 0 request must target eligible peer p1"
-        );
-        let raw_p1 = next_message(&mut r1, MSG_REQUEST).await;
+        let scheduled_rid = inflight_after[0];
+        let scheduled_peer = actor.inflight.get(scheduled_rid).unwrap().peer;
+        let (target_peer, target_remote) = if scheduled_peer == p1 {
+            (p1, &mut r1)
+        } else {
+            assert_eq!(scheduled_peer, p0);
+            // If random peer shuffle picked p0 first, drop p0's claim via NoData so p1
+            // immediately takes over and serves block 0.
+            let raw_p0_retry = next_message(&mut r0, MSG_REQUEST).await;
+            let req_p0_retry: Request = decode(raw_p0_retry).unwrap();
+            assert_eq!(req_p0_retry.id, scheduled_rid);
+            actor
+                .handle(
+                    &reader,
+                    Cmd::Wire {
+                        peer: p0,
+                        msg: Wire::NoData(NoData {
+                            request: req_p0_retry.id,
+                            reason: NOT_AVAILABLE,
+                        }),
+                    },
+                )
+                .await;
+            // Ensure p1 is scheduled (if p0 is still eligible and picked again, mark p0 missing).
+            if actor
+                .blocks
+                .get(&0)
+                .and_then(|b| b.inflight.first())
+                .and_then(|&rid| actor.inflight.get(rid))
+                .map(|r| r.peer)
+                != Some(p1)
+            {
+                let rid2 = actor.blocks.get(&0).unwrap().inflight[0];
+                let _ = next_message(&mut r0, MSG_REQUEST).await;
+                actor
+                    .handle(
+                        &reader,
+                        Cmd::Wire {
+                            peer: p0,
+                            msg: Wire::Range(Range {
+                                drop: true,
+                                start: 0,
+                                length: 1,
+                            }),
+                        },
+                    )
+                    .await;
+                actor
+                    .handle(
+                        &reader,
+                        Cmd::Wire {
+                            peer: p0,
+                            msg: Wire::NoData(NoData {
+                                request: rid2,
+                                reason: NOT_AVAILABLE,
+                            }),
+                        },
+                    )
+                    .await;
+            }
+            (p1, &mut r1)
+        };
+        assert_eq!(target_peer, p1);
+        let raw_p1 = next_message(target_remote, MSG_REQUEST).await;
         let req_p1: Request = decode(raw_p1).unwrap();
         assert_eq!(req_p1.block.unwrap().index, 0);
 

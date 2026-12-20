@@ -327,8 +327,10 @@ fn relay(mut to_r: Channel, mut to_w: Channel) -> mpsc::UnboundedReceiver<(bool,
 }
 
 /// Finding 9, `replicator.js` `_onrequestroundtrip` / `WRITE_FAILED`: a block that verifies
-/// but cannot be stored is a local fault. The peer is paused; it is not probed for a
-/// conflict with an upgrade request (`request: 0`) as a peer that sent bad data is.
+/// but cannot be stored is a local fault. The peer is not paused and is not probed for a
+/// conflict with an upgrade request (`request: 0`) as a peer that sent bad data is; after
+/// hitting the consecutive local storage error bound, the waiting `get()` fails with the
+/// storage error instead of retrying forever.
 #[tokio::test]
 async fn a_storage_write_failure_does_not_probe_the_peer_for_a_conflict() {
     let dirs: Vec<_> = (0..2).map(|_| tempfile::tempdir().unwrap()).collect();
@@ -388,8 +390,15 @@ async fn a_storage_write_failure_does_not_probe_the_peer_for_a_conflict() {
     }
     assert_eq!(probes, 0, "no conflict probe after a local write failure");
     assert!(!r.has(0));
-    assert!(!get.is_finished());
-    get.abort();
+    let err = timeout(T, get)
+        .await
+        .expect("get must fail at the local storage error bound")
+        .unwrap()
+        .expect_err("read-only store must return a storage error");
+    assert!(
+        matches!(err, hypercore::CoreError::Storage(_)),
+        "expected CoreError::Storage, got: {err:?}"
+    );
 }
 
 /// Finding 12 and the second item of 20, `replicator.js` `setDownloading`: when the last

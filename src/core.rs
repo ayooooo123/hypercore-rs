@@ -75,6 +75,26 @@ impl CoreError {
         )
     }
 
+    /// Clones a local storage error for fanning out to multiple waiters on the same request.
+    pub(crate) fn clone_local_storage_error(&self) -> Self {
+        match self {
+            Self::Closed => Self::Closed,
+            Self::Merkle(e) => Self::Merkle(e.clone()),
+            Self::Storage(e) => Self::Storage(match e {
+                StorageError::Rocks(m) => StorageError::Rocks(m.clone()),
+                StorageError::Codec(m) => StorageError::Codec(m.clone()),
+                StorageError::Io(io) => {
+                    StorageError::Io(std::io::Error::new(io.kind(), io.to_string()))
+                }
+                StorageError::Closed => StorageError::Closed,
+                StorageError::ReadOnly => StorageError::ReadOnly,
+                StorageError::Corrupt(m) => StorageError::Corrupt(m.clone()),
+                StorageError::BadArgument(m) => StorageError::BadArgument(m.clone()),
+            }),
+            other => Self::BadArgument(other.to_string()),
+        }
+    }
+
     /// Whether a proof-generation failure reflects local unavailability (e.g. a concurrent
     /// `clear()` removing a block/node, or a local storage error) rather than a malformed
     /// peer request.
