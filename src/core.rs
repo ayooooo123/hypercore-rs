@@ -65,6 +65,37 @@ impl fmt::Display for CoreError {
     }
 }
 
+impl CoreError {
+    /// Whether this error originated from local storage I/O or closure rather than invalid
+    /// data or requests from a remote peer.
+    pub(crate) fn is_local_storage_error(&self) -> bool {
+        matches!(
+            self,
+            Self::Storage(_) | Self::Merkle(MerkleError::Storage(_)) | Self::Closed
+        )
+    }
+
+    /// Whether a proof-generation failure reflects local unavailability (e.g. a concurrent
+    /// `clear()` removing a block/node, or a local storage error) rather than a malformed
+    /// peer request. Out-of-tree `MissingNode` or hash indices remain invalid peer requests.
+    pub(crate) fn is_locally_unavailable_for_proof(
+        &self,
+        tree_length: u64,
+        hash_index: Option<u64>,
+    ) -> bool {
+        let head = tree_length.saturating_mul(2);
+        let in_tree = |idx: u64| idx < head && crate::flat_tree::right_span(idx) < head;
+        self.is_local_storage_error()
+            || match self {
+                Self::NotFound => true,
+                Self::Merkle(MerkleError::MissingNode(idx)) => {
+                    in_tree(*idx) && hash_index.is_none_or(in_tree)
+                }
+                _ => false,
+            }
+    }
+}
+
 impl std::error::Error for CoreError {}
 
 impl From<StorageError> for CoreError {
@@ -218,6 +249,17 @@ pub enum CoreEvent {
     },
     PeerAdd,
     PeerRemove,
+    /// Proof or block verification failed for a peer response.
+    VerificationError {
+        from: Option<[u8; 32]>,
+        message: String,
+    },
+    /// A remote peer sent an invalid request (overflowed parked request window or failed proof).
+    InvalidRequest {
+        from: Option<[u8; 32]>,
+        count: u64,
+        message: String,
+    },
     Close,
 }
 
@@ -847,7 +889,7 @@ impl Core {
             .subscribe()
     }
 
-    fn emit(&self, event: CoreEvent) {
+    pub(crate) fn emit(&self, event: CoreEvent) {
         if let Some(events) = self.inner.events.get() {
             let _ = events.send(event);
         }
@@ -1401,6 +1443,16 @@ impl Core {
         self.replicator().pending_requests().await
     }
 
+    /// Each replicating peer with its requests in flight and data in processing (JS
+    /// `core.peers`: `inflight`, `dataProcessing`). Never waits on the replicator.
+    pub fn peer_stats(&self) -> Vec<crate::replicator::PeerStats> {
+        self.inner
+            .replicator
+            .get()
+            .map(|replicator| replicator.peer_stats())
+            .unwrap_or_default()
+    }
+
     /// Wire requests outstanding across this core's peers (JS `sum(peer.inflight)`).
     pub async fn inflight_requests(&self) -> usize {
         match self.inner.replicator.get() {
@@ -1497,8 +1549,13 @@ impl Core {
 
     // Replication
 
-    /// Generates the proof (with block value and manifest) answering `req`.
-    pub(crate) fn proof_for(&self, req: &ProofRequest, with_manifest: bool) -> Result<Data> {
+    /// Generates the proof (with block value and manifest) answering `req`, returning the
+    /// tree length snapshot used during proof generation alongside the result.
+    pub(crate) fn proof_for_with_length(
+        &self,
+        req: &ProofRequest,
+        with_manifest: bool,
+    ) -> (u64, Result<Data>) {
         let (tree, manifest) = {
             let st = self.state();
             (
@@ -1508,16 +1565,25 @@ impl Core {
                     .flatten(),
             )
         };
-        let mut data = merkle::proof(&tree, &self.inner.storage, req)?;
-        if let Some(b) = data.block.as_mut() {
-            b.value = self
-                .inner
-                .storage
-                .get_block(b.index)?
-                .ok_or(CoreError::NotFound)?;
-        }
-        data.manifest = manifest;
-        Ok(data)
+        let length = tree.length;
+        let proof = (|| {
+            let mut data = merkle::proof(&tree, &self.inner.storage, req)?;
+            if let Some(b) = data.block.as_mut() {
+                b.value = self
+                    .inner
+                    .storage
+                    .get_block(b.index)?
+                    .ok_or(CoreError::NotFound)?;
+            }
+            data.manifest = manifest;
+            Ok(data)
+        })();
+        (length, proof)
+    }
+
+    /// Generates the proof (with block value and manifest) answering `req`.
+    pub(crate) fn proof_for(&self, req: &ProofRequest, with_manifest: bool) -> Result<Data> {
+        self.proof_for_with_length(req, with_manifest).1
     }
 
     /// `core.verify`: checks a remote proof and stores what it carries.

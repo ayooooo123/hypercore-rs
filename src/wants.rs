@@ -1,22 +1,49 @@
 //! Port of `hypercore/lib/wants.js`: which block ranges we asked a peer to
 //! describe (`want`/`unwant`), and which ranges a peer asked us to describe.
-//! Only the compat batch size (2^21 blocks) is on the wire today.
+//! Defaults to the compat batch size (2^21 blocks) unless `enable_small_wants(true)`
+//! is set, which switches outbound wants to `SMALL_WANT_BATCH` (4096 blocks) and
+//! unrounded `any: true` ranges.
 
 use std::collections::{HashMap, HashSet};
 use std::hash::Hash;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use compact_encoding::hypercore::Want;
 
 pub const WANT_BATCH: u64 = 65536 * 4 * 8;
+pub const SMALL_WANT_BATCH: u64 = 128 * 4 * 8;
 const MAX_REMOTE_BATCHES: usize = 4;
 const MAX_RANGE: u64 = 8 * 256 * 1024;
 const MIN_RANGE: u64 = 32;
 const MAX: usize = 512;
 const MAX_ANY: usize = 16;
 
+static SMALL_WANTS: AtomicBool = AtomicBool::new(false);
+
+/// Enables or disables outbound `SMALL_WANTS` (`4096`-block batches and unrounded `any: true` ranges).
+/// Defaults to `false` (compat `WANT_BATCH = 2_097_152`, `any: false`).
+pub fn enable_small_wants(enabled: bool) {
+    SMALL_WANTS.store(enabled, Ordering::Release);
+}
+
+/// Returns whether outbound `SMALL_WANTS` is currently enabled.
+pub fn small_wants_enabled() -> bool {
+    SMALL_WANTS.load(Ordering::Acquire)
+}
+
+#[inline]
+pub(crate) fn current_want_batch() -> u64 {
+    if small_wants_enabled() {
+        SMALL_WANT_BATCH
+    } else {
+        WANT_BATCH
+    }
+}
+
 struct AnyWant<H> {
     start: u64,
     length: u64,
+    any: bool,
     handles: HashSet<H>,
 }
 
@@ -28,6 +55,7 @@ pub struct WantUpdate {
 }
 
 pub struct LocalWants<H> {
+    small_wants: bool,
     destroyed: bool,
     wants: HashMap<u64, HashSet<H>>,
     free: Vec<u64>,
@@ -36,35 +64,54 @@ pub struct LocalWants<H> {
 
 impl<H: Eq + Hash + Copy> Default for LocalWants<H> {
     fn default() -> Self {
+        Self::with_small_wants(small_wants_enabled())
+    }
+}
+
+impl<H: Eq + Hash + Copy> LocalWants<H> {
+    pub(crate) fn with_small_wants(small_wants: bool) -> Self {
         Self {
+            small_wants,
             destroyed: false,
             wants: HashMap::new(),
             free: vec![],
             any: vec![],
         }
     }
-}
 
-impl<H: Eq + Hash + Copy> LocalWants<H> {
+    #[inline]
+    fn batch_size(&self) -> u64 {
+        if self.small_wants {
+            SMALL_WANT_BATCH
+        } else {
+            WANT_BATCH
+        }
+    }
+
     pub fn add(&mut self, index: u64, handle: H) -> Option<WantUpdate> {
-        self.add_batch(index / WANT_BATCH, handle)
+        self.add_batch(index / self.batch_size(), handle)
     }
 
     pub fn add_any_range(&mut self, start: u64, length: u64, handle: H) -> Option<Want> {
         if self.destroyed {
             return None;
         }
-        let r = start & (WANT_BATCH - 1);
-        let start = start - r;
-        let mut length = length + r;
-        let r = length & (WANT_BATCH - 1);
-        if r != 0 {
-            length = length - r + WANT_BATCH;
-        }
+        let (start, length, any) = if self.small_wants {
+            (start, length, true)
+        } else {
+            let r = start & (WANT_BATCH - 1);
+            let start = start - r;
+            let mut length = length + r;
+            let r = length & (WANT_BATCH - 1);
+            if r != 0 {
+                length = length - r + WANT_BATCH;
+            }
+            (start, length, false)
+        };
         if let Some(w) = self
             .any
             .iter_mut()
-            .find(|w| w.start == start && w.length == length)
+            .find(|w| w.start == start && w.length == length && w.any == any)
         {
             w.handles.insert(handle);
             return None;
@@ -72,13 +119,10 @@ impl<H: Eq + Hash + Copy> LocalWants<H> {
         self.any.push(AnyWant {
             start,
             length,
+            any,
             handles: HashSet::from([handle]),
         });
-        Some(Want {
-            start,
-            length,
-            any: false,
-        })
+        Some(Want { start, length, any })
     }
 
     pub fn remove_any_range(&mut self, start: u64, length: u64, handle: H) -> Option<Want> {
@@ -90,11 +134,11 @@ impl<H: Eq + Hash + Copy> LocalWants<H> {
         if !self.any[i].handles.is_empty() {
             return None;
         }
-        self.any.swap_remove(i);
+        let removed = self.any.swap_remove(i);
         Some(Want {
-            start,
-            length,
-            any: false,
+            start: removed.start,
+            length: removed.length,
+            any: removed.any,
         })
     }
 
@@ -120,20 +164,21 @@ impl<H: Eq + Hash + Copy> LocalWants<H> {
             self.wants.insert(batch, HashSet::from([handle]));
             return None;
         }
+        let batch_size = self.batch_size();
         let mut unwant = None;
         if self.wants.len() + self.free.len() == MAX {
             let f = self.free.pop()?;
             unwant = Some(Want {
-                start: f * WANT_BATCH,
-                length: WANT_BATCH,
+                start: f * batch_size,
+                length: batch_size,
                 any: false,
             });
         }
         self.wants.insert(batch, HashSet::from([handle]));
         Some(WantUpdate {
             want: Some(Want {
-                start: batch * WANT_BATCH,
-                length: WANT_BATCH,
+                start: batch * batch_size,
+                length: batch_size,
                 any: false,
             }),
             unwant,
@@ -307,10 +352,24 @@ impl RemoteWants {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Mutex;
+
     use super::*;
+
+    static SMALL_WANTS_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    struct SmallWantsResetGuard;
+    impl Drop for SmallWantsResetGuard {
+        fn drop(&mut self) {
+            enable_small_wants(false);
+        }
+    }
 
     #[test]
     fn local_batches_dedupe_and_free() {
+        let _guard = SMALL_WANTS_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let mut w = LocalWants::<u32>::default();
         let u = w.add(5, 1).unwrap();
         assert_eq!(
@@ -333,12 +392,96 @@ mod tests {
 
     #[test]
     fn any_ranges_round_to_batches() {
+        let _guard = SMALL_WANTS_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let mut w = LocalWants::<u32>::default();
         let want = w.add_any_range(10, 5, 1).unwrap();
-        assert_eq!((want.start, want.length), (0, WANT_BATCH));
+        assert_eq!((want.start, want.length, want.any), (0, WANT_BATCH, false));
         assert!(w.add_any_range(0, 100, 2).is_none());
         assert!(w.remove_any_range(0, WANT_BATCH, 1).is_none());
-        assert!(w.remove_any_range(0, WANT_BATCH, 2).is_some());
+        let unwant = w.remove_any_range(0, WANT_BATCH, 2).unwrap();
+        assert_eq!(
+            (unwant.start, unwant.length, unwant.any),
+            (0, WANT_BATCH, false)
+        );
+    }
+
+    #[test]
+    fn small_wants_uses_4096_batch_and_unrounded_any_ranges() {
+        assert_eq!(SMALL_WANT_BATCH, 4096);
+        assert_eq!(WANT_BATCH, 2_097_152);
+
+        let mut w = LocalWants::<u32>::with_small_wants(true);
+        let u0 = w.add(5, 1).unwrap();
+        assert_eq!(
+            u0.want,
+            Some(Want {
+                start: 0,
+                length: SMALL_WANT_BATCH,
+                any: false,
+            })
+        );
+        assert!(w.add(4095, 2).is_none(), "same 4096 batch");
+        let u1 = w.add(4096, 3).unwrap();
+        assert_eq!(
+            u1.want,
+            Some(Want {
+                start: 4096,
+                length: SMALL_WANT_BATCH,
+                any: false,
+            })
+        );
+
+        let any_want = w.add_any_range(10, 5, 1).unwrap();
+        assert_eq!(
+            any_want,
+            Want {
+                start: 10,
+                length: 5,
+                any: true,
+            }
+        );
+        assert!(
+            w.add_any_range(10, 5, 2).is_none(),
+            "duplicate unrounded any range dedupes"
+        );
+        assert!(w.remove_any_range(10, 5, 1).is_none());
+        let any_unwant = w.remove_any_range(10, 5, 2).unwrap();
+        assert_eq!(
+            any_unwant,
+            Want {
+                start: 10,
+                length: 5,
+                any: true,
+            }
+        );
+    }
+
+    #[test]
+    fn enable_small_wants_toggle_switches_default_local_wants() {
+        let _guard = SMALL_WANTS_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let _reset = SmallWantsResetGuard;
+
+        assert!(!small_wants_enabled());
+        let mut compat = LocalWants::<u32>::default();
+        assert_eq!(compat.add(0, 1).unwrap().want.unwrap().length, 2_097_152);
+        assert!(!compat.add_any_range(10, 5, 1).unwrap().any);
+
+        enable_small_wants(true);
+        assert!(small_wants_enabled());
+        let mut small = LocalWants::<u32>::default();
+        assert_eq!(small.add(0, 1).unwrap().want.unwrap().length, 4096);
+        let small_any = small.add_any_range(10, 5, 1).unwrap();
+        assert_eq!(
+            (small_any.start, small_any.length, small_any.any),
+            (10, 5, true)
+        );
+
+        enable_small_wants(false);
+        assert!(!small_wants_enabled());
     }
 
     #[test]
