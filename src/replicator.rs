@@ -6714,4 +6714,66 @@ mod tests {
 
         a.destroy();
     }
+
+    #[tokio::test]
+    async fn out_of_tree_hash_request_still_penalizes_after_concurrent_append() {
+        let (_dir, core) = writer_core(56, &[b"b0", b"b1"]).await;
+        let mut events = core.events();
+        let (mut actor, mut rx) = test_actor(&core);
+        let peer_key = [0x96; 32];
+        let (id, a, _remote) = add_peer(&mut actor, &core, peer_key);
+
+        // Tree has 2 blocks (head = 4). Node 4 is out of tree during proof generation.
+        let req = Request {
+            id: 10,
+            fork: core.fork(),
+            hash: Some(RequestBlock { index: 4, nodes: 0 }),
+            ..Default::default()
+        };
+        actor
+            .handle(
+                &core,
+                Cmd::Wire {
+                    peer: id,
+                    msg: Wire::Request(req),
+                },
+            )
+            .await;
+
+        let proof_cmd = loop {
+            let cmd = tokio::time::timeout(WAIT, rx.recv())
+                .await
+                .expect("proof timeout")
+                .expect("proof cmd");
+            if matches!(cmd, Cmd::Proof { .. }) {
+                break cmd;
+            }
+        };
+
+        // Append a third block before the actor classifies the proof failure: node 4 is now
+        // inside the new tree, but was out-of-tree when the proof was generated.
+        core.append(&[b"b2".as_slice()]).await.unwrap();
+
+        actor.handle(&core, proof_cmd).await;
+
+        assert_eq!(
+            actor.peer(id).unwrap().invalid_requests,
+            1,
+            "concurrent append before classification must not forgive out-of-tree hash request"
+        );
+        let mut saw_invalid = false;
+        while let Ok(ev) = events.try_recv() {
+            if let CoreEvent::InvalidRequest { from, count, .. } = ev {
+                assert_eq!(from, Some(peer_key));
+                assert_eq!(count, 1);
+                saw_invalid = true;
+            }
+        }
+        assert!(
+            saw_invalid,
+            "out-of-tree hash request must still emit CoreEvent::InvalidRequest after append"
+        );
+
+        a.destroy();
+    }
 }
