@@ -232,6 +232,7 @@ struct PeerCounters {
     remote_public_key: Option<[u8; 32]>,
     unanswered: Mutex<HashSet<ReqId>>,
     packed: std::sync::atomic::AtomicU64,
+    closed: std::sync::atomic::AtomicBool,
 }
 
 impl PeerCounters {
@@ -1127,6 +1128,7 @@ impl Actor {
                     inflight: vec![],
                     waiters: vec![(waiter, reply)],
                 });
+                self.update_seeks(core);
                 self.update_all(core);
             }
             Cmd::Cancel(waiter) => self.cancel(core, waiter),
@@ -1346,10 +1348,10 @@ impl Actor {
         }
         let _ = length;
         if let Some(stats) = self.peer(id).map(|p| p.stats.clone()) {
-            self.board
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(id, stats);
+            let mut board = self.board.lock().unwrap_or_else(|e| e.into_inner());
+            if !stats.closed.load(std::sync::atomic::Ordering::Acquire) {
+                board.insert(id, stats);
+            }
         }
         self.if_available -= 1;
         self.had_peers = true;
@@ -4107,6 +4109,9 @@ struct ForwardTeardown {
 impl ForwardTeardown {
     fn remove_from_board(&self) {
         let mut board = self.board.lock().unwrap_or_else(|e| e.into_inner());
+        self.stats
+            .closed
+            .store(true, std::sync::atomic::Ordering::Release);
         if board
             .get(&self.peer)
             .is_some_and(|entry| Arc::ptr_eq(entry, &self.stats))
