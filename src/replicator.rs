@@ -6658,4 +6658,268 @@ mod tests {
         a0.destroy();
         a1.destroy();
     }
+
+    #[tokio::test]
+    async fn single_peer_transient_local_storage_error_recovers_without_pausing_or_dropping_uploads()
+     {
+        // Single connected peer: one transient local storage read error must NOT pause the peer,
+        // must immediately reschedule block 0 on the healthy peer, must allow the retry to resolve
+        // the waiter, and must NOT drop outgoing block responses to that peer.
+        let (_wdir, writer) = writer_core(55, &[b"b0", b"b1", b"b2", b"b3"]).await;
+        let rdir = tempfile::tempdir().unwrap();
+        let rstore = crate::storage::Store::open(rdir.path()).unwrap();
+        let reader = Core::open(
+            &rstore,
+            crate::CoreOptions {
+                key: Some(*writer.key()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        // Sync reader's tree length to 4 and give reader block 1 locally so it can answer an
+        // incoming block request from the peer after the transient error.
+        let upgrade_proof = writer
+            .proof_for(
+                &ProofRequest {
+                    upgrade: Some(RequestUpgrade {
+                        start: 0,
+                        length: 4,
+                    }),
+                    ..Default::default()
+                },
+                true,
+            )
+            .unwrap();
+        reader.verify(upgrade_proof, None).await.unwrap();
+        let b1_proof = writer
+            .proof_for(
+                &ProofRequest {
+                    block: Some(RequestBlock { index: 1, nodes: 2 }),
+                    ..Default::default()
+                },
+                false,
+            )
+            .unwrap();
+        reader.verify(b1_proof, None).await.unwrap();
+        assert!(reader.has(1));
+
+        let mut events = reader.events();
+        let (mut actor, _rx) = test_actor(&reader);
+        let (p0, a0, mut r0) = add_peer(&mut actor, &reader, [0xa9; 32]);
+        actor.handle(&reader, sync(p0, 0, 4)).await;
+        actor
+            .handle(
+                &reader,
+                Cmd::Wire {
+                    peer: p0,
+                    msg: Wire::Range(Range {
+                        drop: false,
+                        start: 0,
+                        length: 4,
+                    }),
+                },
+            )
+            .await;
+
+        let (reply0, mut rx0) = oneshot::channel();
+        actor.add_block(&reader, 0, 60, reply0);
+        let raw_first = next_message(&mut r0, MSG_REQUEST).await;
+        let req_first: Request = decode(raw_first).unwrap();
+        assert_eq!(req_first.block.unwrap().index, 0);
+
+        // Inject one transient local Merkle read error for p0's reply.
+        let req_a = actor.on_request_roundtrip(&reader, req_first.id).unwrap();
+        actor.after_verify(
+            &reader,
+            p0,
+            Some(req_first.id),
+            Some(req_a),
+            Data::default(),
+            Err(CoreError::Merkle(merkle::MerkleError::Storage(
+                "transient local read error".into(),
+            ))),
+        );
+
+        assert!(
+            !actor.peer(p0).unwrap().paused,
+            "single peer must NOT be paused after a local storage error"
+        );
+        while let Ok(ev) = events.try_recv() {
+            assert!(
+                !matches!(ev, CoreEvent::VerificationError { .. }),
+                "local storage error must not emit VerificationError, got: {ev:?}"
+            );
+        }
+
+        // The actor must immediately reschedule block 0 on p0 without conflict probing (id == 0).
+        let raw_retry = next_message(&mut r0, MSG_REQUEST).await;
+        let req_retry: Request = decode(raw_retry).unwrap();
+        assert_ne!(req_retry.id, 0, "must not send a conflict probe");
+        assert_eq!(
+            req_retry.block.unwrap().index,
+            0,
+            "must immediately retry block 0 on the unpaused peer"
+        );
+
+        // Outgoing block responses to p0 must NOT be dropped while recovering.
+        let incoming = Request {
+            id: 77,
+            fork: reader.fork(),
+            block: Some(RequestBlock { index: 1, nodes: 0 }),
+            ..Default::default()
+        };
+        let proof_b1 = reader
+            .proof_for(
+                &ProofRequest {
+                    block: incoming.block,
+                    ..Default::default()
+                },
+                false,
+            )
+            .unwrap();
+        actor.answer_request(&reader, p0, 1, &incoming, Ok(Some(proof_b1)));
+        let raw_out = next_message(&mut r0, MSG_DATA).await;
+        let out_data: Data = decode(raw_out).unwrap();
+        assert_eq!(out_data.request, 77);
+        assert_eq!(
+            out_data.block.unwrap().value,
+            Bytes::from_static(b"b1"),
+            "outgoing block response must still be sent to p0"
+        );
+
+        // Now p0's retry succeeds and resolves the waiter with b0.
+        let mut answer = writer
+            .proof_for(
+                &ProofRequest {
+                    block: req_retry.block,
+                    ..Default::default()
+                },
+                false,
+            )
+            .unwrap();
+        answer.request = req_retry.id;
+        answer.block.as_mut().unwrap().value = Bytes::from_static(b"b0");
+        actor
+            .handle(
+                &reader,
+                Cmd::Wire {
+                    peer: p0,
+                    msg: Wire::Data(Box::new(answer)),
+                },
+            )
+            .await;
+
+        let got = rx0
+            .try_recv()
+            .expect("waiter must receive block 0 after transient local error recovers")
+            .unwrap();
+        assert_eq!(got, Bytes::from_static(b"b0"));
+        assert!(!actor.peer(p0).unwrap().paused);
+
+        a0.destroy();
+    }
+
+    #[tokio::test]
+    async fn single_peer_persistent_local_storage_error_fails_waiter_at_bound_without_pausing() {
+        // Single connected peer: repeated local storage errors on the same block must fail the
+        // waiting get() with the local storage error at the retry bound instead of looping
+        // forever, while keeping the healthy peer unpaused and emitting no VerificationError.
+        let (_wdir, writer) = writer_core(56, &[b"b0", b"b1", b"b2", b"b3"]).await;
+        let rdir = tempfile::tempdir().unwrap();
+        let rstore = crate::storage::Store::open(rdir.path()).unwrap();
+        let reader = Core::open(
+            &rstore,
+            crate::CoreOptions {
+                key: Some(*writer.key()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let upgrade_proof = writer
+            .proof_for(
+                &ProofRequest {
+                    upgrade: Some(RequestUpgrade {
+                        start: 0,
+                        length: 4,
+                    }),
+                    ..Default::default()
+                },
+                true,
+            )
+            .unwrap();
+        reader.verify(upgrade_proof, None).await.unwrap();
+
+        let mut events = reader.events();
+        let (mut actor, _rx) = test_actor(&reader);
+        let (p0, a0, mut r0) = add_peer(&mut actor, &reader, [0xaa; 32]);
+        actor.handle(&reader, sync(p0, 0, 4)).await;
+        actor
+            .handle(
+                &reader,
+                Cmd::Wire {
+                    peer: p0,
+                    msg: Wire::Range(Range {
+                        drop: false,
+                        start: 0,
+                        length: 4,
+                    }),
+                },
+            )
+            .await;
+
+        let (reply0, mut rx0) = oneshot::channel();
+        actor.add_block(&reader, 0, 61, reply0);
+
+        for attempt in 1..=3 {
+            let raw = next_message(&mut r0, MSG_REQUEST).await;
+            let req_wire: Request = decode(raw).unwrap();
+            assert_ne!(req_wire.id, 0, "must not send a conflict probe");
+            assert_eq!(req_wire.block.unwrap().index, 0);
+
+            let req = actor.on_request_roundtrip(&reader, req_wire.id).unwrap();
+            actor.after_verify(
+                &reader,
+                p0,
+                Some(req_wire.id),
+                Some(req),
+                Data::default(),
+                Err(CoreError::Storage(crate::storage::StorageError::Rocks(
+                    "disk full".into(),
+                ))),
+            );
+            assert!(
+                !actor.peer(p0).unwrap().paused,
+                "peer must remain unpaused after local storage error attempt {attempt}"
+            );
+            if attempt < 3 {
+                assert!(
+                    rx0.try_recv().is_err(),
+                    "waiter must retry before hitting bound on attempt {attempt}"
+                );
+            }
+        }
+
+        let err = rx0
+            .try_recv()
+            .expect("waiter must receive storage error once retry bound is reached")
+            .expect_err("persistent local storage error must fail waiter");
+        assert!(
+            err.is_local_storage_error(),
+            "expected local storage error, got: {err:?}"
+        );
+        assert!(
+            !actor.blocks.contains_key(&0),
+            "block 0 request must be removed after failing at bound"
+        );
+        while let Ok(ev) = events.try_recv() {
+            assert!(
+                !matches!(ev, CoreEvent::VerificationError { .. }),
+                "local storage error must not emit VerificationError, got: {ev:?}"
+            );
+        }
+
+        a0.destroy();
+    }
 }
