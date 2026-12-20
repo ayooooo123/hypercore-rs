@@ -6975,4 +6975,200 @@ mod tests {
         assert_eq!((reader.fork(), reader.length()), (1, 4));
         a.destroy();
     }
+
+    #[tokio::test]
+    async fn queued_seek_with_stale_window_after_upgrade_still_resolves() {
+        // Caller captured stale window `(start=2, end=0)` while reader was at length 2,
+        // before the actor committed an upgrade to length 4. When `Cmd::Seek` is registered
+        // after the upgrade, the actor must recompute the window from the current tree so
+        // `request_seek` sends a hash/seek request and the waiter resolves.
+        let (_wdir, writer) = writer_core(58, &[b"aaaa", b"bbbb", b"cccc", b"dddd"]).await;
+        let rdir = tempfile::tempdir().unwrap();
+        let rstore = crate::storage::Store::open(rdir.path()).unwrap();
+        let reader = Core::open(
+            &rstore,
+            crate::CoreOptions {
+                key: Some(*writer.key()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let upgrade4 = writer
+            .proof_for(
+                &ProofRequest {
+                    upgrade: Some(RequestUpgrade {
+                        start: 0,
+                        length: 4,
+                    }),
+                    ..Default::default()
+                },
+                true,
+            )
+            .unwrap();
+        reader.verify(upgrade4, None).await.unwrap();
+        assert_eq!(reader.length(), 4);
+
+        let (mut actor, _rx) = test_actor(&reader);
+        let (id, a, mut remote) = add_peer(&mut actor, &reader, [0x98; 32]);
+        actor.peer_mut(id).unwrap().remote_supports_seeks = true;
+        actor
+            .handle(
+                &reader,
+                Cmd::Wire {
+                    peer: id,
+                    msg: Wire::Sync(Sync {
+                        fork: 0,
+                        length: 4,
+                        remote_length: 4,
+                        downloading: true,
+                        uploading: true,
+                        can_upgrade: true,
+                        has_manifest: true,
+                        allow_push: false,
+                    }),
+                },
+            )
+            .await;
+        actor
+            .handle(
+                &reader,
+                Cmd::Wire {
+                    peer: id,
+                    msg: Wire::Range(Range {
+                        drop: false,
+                        start: 0,
+                        length: 4,
+                    }),
+                },
+            )
+            .await;
+
+        // Register Cmd::Seek carrying the stale pre-upgrade window `(2, 0)` for byte 13.
+        let (reply_tx, mut reply_rx) = oneshot::channel();
+        actor
+            .handle(
+                &reader,
+                Cmd::Seek {
+                    bytes: 13,
+                    padding: 0,
+                    start: 2,
+                    end: 0,
+                    waiter: 58,
+                    reply: reply_tx,
+                },
+            )
+            .await;
+
+        let raw = tokio::time::timeout(
+            Duration::from_millis(500),
+            next_message(&mut remote, MSG_REQUEST),
+        )
+        .await
+        .expect("actor must send a seek/hash request instead of stalling on stale window");
+        let req: Request = decode(raw).unwrap();
+        let mut answer = writer
+            .proof_for(
+                &ProofRequest {
+                    block: req.block,
+                    hash: req.hash,
+                    seek: req.seek,
+                    upgrade: req.upgrade,
+                },
+                req.manifest,
+            )
+            .unwrap();
+        answer.request = req.id;
+        actor
+            .handle(
+                &reader,
+                Cmd::Wire {
+                    peer: id,
+                    msg: Wire::Data(Box::new(answer)),
+                },
+            )
+            .await;
+
+        assert!(
+            reply_rx.try_recv().unwrap().unwrap(),
+            "stale-window seek must resolve cleanly after actor recomputes window"
+        );
+        a.destroy();
+    }
+
+    #[tokio::test]
+    async fn peer_stats_never_lists_peer_disconnected_before_opened_handled() {
+        let (_dir, core) = writer_core(59, &[b"block"]).await;
+        let replicator = core.replicator();
+        let peer_key = [0x99; 32];
+        let ((ar, aw), (br, bw)) = protomux::memory::duplex(16);
+        let info_a = protomux::StreamInfo {
+            is_initiator: true,
+            handshake_hash: Some([14; 64]),
+            remote_public_key: Some(peer_key),
+        };
+        let info_b = protomux::StreamInfo {
+            is_initiator: false,
+            handshake_hash: Some([14; 64]),
+            remote_public_key: Some([0x9a; 32]),
+        };
+        let a = Mux::new(ar, aw, info_a);
+        let b = Mux::new(br, bw, info_b);
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut actor = Actor::new(
+            Arc::downgrade(&core.inner),
+            *core.discovery_key(),
+            tx,
+            Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        );
+        let rep = Replicator {
+            tx: actor.tx.clone(),
+            dk: *core.discovery_key(),
+            finding: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            shared: replicator.shared.clone(),
+            board: actor.board.clone(),
+        };
+
+        assert!(actor.make_peer(&core, &a));
+        let remote_hs = encode(&Handshake {
+            seeks: true,
+            capability: crypto::replicate_capability(false, core.key(), &[14; 64]),
+        });
+        let remote = b
+            .open_channel(ChannelOptions {
+                id: Some(core.discovery_key()),
+                handshake: &remote_hs,
+                ..ChannelOptions::new(PROTOCOL)
+            })
+            .unwrap();
+
+        // Reader queues Opened, then disconnects and runs teardown BEFORE the actor handles Opened.
+        let opened = tokio::time::timeout(WAIT, rx.recv())
+            .await
+            .expect("opened timeout")
+            .expect("opened cmd");
+        assert!(matches!(opened, Cmd::Opened { peer: 0, .. }));
+
+        remote.close();
+        b.destroy();
+
+        let closed = tokio::time::timeout(WAIT, rx.recv())
+            .await
+            .expect("closed timeout")
+            .expect("closed cmd");
+        assert!(matches!(closed, Cmd::Closed { peer: 0, .. }));
+        assert!(rep.peer_stats().is_empty());
+
+        // Now actor processes the queued Opened before Closed: peer_stats MUST NOT resurrect the dead peer!
+        actor.handle(&core, opened).await;
+        assert!(
+            rep.peer_stats().is_empty(),
+            "peer disconnected before Opened was handled must never appear in peer_stats"
+        );
+
+        actor.handle(&core, closed).await;
+        assert!(rep.peer_stats().is_empty());
+        a.destroy();
+    }
 }
