@@ -6811,4 +6811,145 @@ mod tests {
 
         a.destroy();
     }
+
+    #[tokio::test]
+    async fn pending_seek_after_partial_upgrade_survives_longer_fork_reorg() {
+        // Writer starts with 2 blocks (8 bytes). A reader starts at length 1 (4 bytes),
+        // opens a seek for byte 13 (past length 2), receives a partial upgrade to length 2
+        // (leaving seek window `(start=2, end=0)`), and then adopts a longer 4-block fork
+        // via `apply_reorg`. `apply_reorg` must refresh the seek window before rescheduling
+        // so `request_seek` never underflows `end - start`, and the seek resolves cleanly.
+        let (_wdir, writer) = writer_core(57, &[b"aaaa", b"bbbb"]).await;
+        let rdir = tempfile::tempdir().unwrap();
+        let rstore = crate::storage::Store::open(rdir.path()).unwrap();
+        let reader = Core::open(
+            &rstore,
+            crate::CoreOptions {
+                key: Some(*writer.key()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let (mut actor, _rx) = test_actor(&reader);
+        let (id, a, mut remote) = add_peer(&mut actor, &reader, [0x97; 32]);
+        actor.peer_mut(id).unwrap().remote_supports_seeks = true;
+
+        // Register a pending seek for byte 13 (beyond length 2).
+        let (reply_tx, mut reply_rx) = oneshot::channel();
+        actor
+            .handle(
+                &reader,
+                Cmd::Seek {
+                    bytes: 13,
+                    padding: 0,
+                    start: 0,
+                    end: 0,
+                    waiter: 57,
+                    reply: reply_tx,
+                },
+            )
+            .await;
+
+        // Partial upgrade to length 2 on fork 0: seek is still beyond byte_length (8), so
+        // `update_seeks` refreshes the kept window to `(start=2, end=0)`.
+        let upgrade2 = writer
+            .proof_for(
+                &ProofRequest {
+                    upgrade: Some(RequestUpgrade {
+                        start: 0,
+                        length: 2,
+                    }),
+                    ..Default::default()
+                },
+                true,
+            )
+            .unwrap();
+        actor
+            .handle(
+                &reader,
+                Cmd::Wire {
+                    peer: id,
+                    msg: Wire::Data(Box::new(upgrade2)),
+                },
+            )
+            .await;
+        assert_eq!(reader.length(), 2);
+        assert_eq!(actor.seeks.len(), 1);
+        assert_eq!((actor.seeks[0].start, actor.seeks[0].end), (2, 0));
+
+        // Writer forks to fork 1 with 4 blocks (16 bytes, covering byte 13 in block 3).
+        writer.truncate(1, Some(1)).await.unwrap();
+        writer
+            .append(&[b"cccc".as_slice(), b"dddd".as_slice(), b"eeee".as_slice()])
+            .await
+            .unwrap();
+        assert_eq!((writer.fork(), writer.length()), (1, 4));
+
+        // Peer announces fork 1 length 4 and drives the reorg to completion without running
+        // any queued Cmd::Truncated first.
+        actor
+            .handle(
+                &reader,
+                Cmd::Wire {
+                    peer: id,
+                    msg: Wire::Sync(Sync {
+                        fork: 1,
+                        length: 4,
+                        remote_length: 2,
+                        downloading: true,
+                        uploading: true,
+                        can_upgrade: true,
+                        has_manifest: true,
+                        allow_push: false,
+                    }),
+                },
+            )
+            .await;
+        actor
+            .handle(
+                &reader,
+                Cmd::Wire {
+                    peer: id,
+                    msg: Wire::Range(Range {
+                        drop: false,
+                        start: 0,
+                        length: 4,
+                    }),
+                },
+            )
+            .await;
+
+        let mut steps = 0;
+        while reply_rx.try_recv().is_err() {
+            steps += 1;
+            assert!(steps <= 16, "reorg + seek did not resolve within 16 steps");
+            let raw = next_message(&mut remote, MSG_REQUEST).await;
+            let req: Request = decode(raw).unwrap();
+            let mut answer = writer
+                .proof_for(
+                    &ProofRequest {
+                        block: req.block,
+                        hash: req.hash,
+                        seek: req.seek,
+                        upgrade: req.upgrade,
+                    },
+                    req.manifest,
+                )
+                .unwrap();
+            answer.request = req.id;
+            actor
+                .handle(
+                    &reader,
+                    Cmd::Wire {
+                        peer: id,
+                        msg: Wire::Data(Box::new(answer)),
+                    },
+                )
+                .await;
+        }
+
+        assert_eq!((reader.fork(), reader.length()), (1, 4));
+        a.destroy();
+    }
 }
