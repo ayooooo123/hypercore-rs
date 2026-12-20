@@ -6916,6 +6916,12 @@ mod tests {
             block: Some(RequestBlock { index: 1, nodes: 0 }),
             ..Default::default()
         };
+        let seq = actor.next_id();
+        actor
+            .peer_mut(p0)
+            .unwrap()
+            .remote_requests
+            .insert(incoming.id, (seq, incoming.clone()));
         let proof_b1 = reader
             .proof_for(
                 &ProofRequest {
@@ -6925,7 +6931,7 @@ mod tests {
                 false,
             )
             .unwrap();
-        actor.answer_request(&reader, p0, 1, &incoming, Ok(Some(proof_b1)));
+        actor.answer_request(&reader, p0, seq, &incoming, Ok(Some(proof_b1)));
         let raw_out = next_message(&mut r0, MSG_DATA).await;
         let out_data: Data = decode(raw_out).unwrap();
         assert_eq!(out_data.request, 77);
