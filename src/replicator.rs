@@ -6974,36 +6974,47 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn single_peer_persistent_local_storage_error_fails_waiter_at_bound_without_pausing() {
-        // Single connected peer: repeated local storage errors on the same block must fail the
-        // waiting get() with the local storage error at the retry bound instead of looping
-        // forever, while keeping the healthy peer unpaused and emitting no VerificationError.
+    async fn range_download_persistent_local_storage_error_fails_at_bound_and_stops_requests() {
+        // Core::download range with persistent write failure (read-only store): must fail the
+        // range with CoreError::Storage after MAX_LOCAL_STORAGE_ERRORS, leave the peer unpaused,
+        // emit no VerificationError, and send no further block requests.
         let (_wdir, writer) = writer_core(56, &[b"b0", b"b1", b"b2", b"b3"]).await;
         let rdir = tempfile::tempdir().unwrap();
-        let rstore = crate::storage::Store::open(rdir.path()).unwrap();
+        {
+            let store = crate::storage::Store::open(rdir.path()).unwrap();
+            let reader = Core::open(
+                &store,
+                crate::CoreOptions {
+                    key: Some(*writer.key()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let upgrade = writer
+                .proof_for(
+                    &ProofRequest {
+                        upgrade: Some(RequestUpgrade {
+                            start: 0,
+                            length: 4,
+                        }),
+                        ..Default::default()
+                    },
+                    true,
+                )
+                .unwrap();
+            reader.verify(upgrade, None).await.unwrap();
+            reader.close();
+            store.close();
+        }
+        let ro_store = crate::storage::Store::open_read_only(rdir.path()).unwrap();
         let reader = Core::open(
-            &rstore,
+            &ro_store,
             crate::CoreOptions {
                 key: Some(*writer.key()),
                 ..Default::default()
             },
         )
         .unwrap();
-
-        let upgrade_proof = writer
-            .proof_for(
-                &ProofRequest {
-                    upgrade: Some(RequestUpgrade {
-                        start: 0,
-                        length: 4,
-                    }),
-                    ..Default::default()
-                },
-                true,
-            )
-            .unwrap();
-        reader.verify(upgrade_proof, None).await.unwrap();
-
         let mut events = reader.events();
         let (mut actor, _rx) = test_actor(&reader);
         let (p0, a0, mut r0) = add_peer(&mut actor, &reader, [0xaa; 32]);
@@ -7021,50 +7032,60 @@ mod tests {
                 },
             )
             .await;
+        // Restrict inflight to 1 so each range block request/reply cycle is strictly sequential.
+        actor.peer_mut(p0).unwrap().inflight_range = (1, 1);
 
-        let (reply0, mut rx0) = oneshot::channel();
-        actor.add_block(&reader, 0, 61, reply0);
+        let (reply, mut rx) = oneshot::channel();
+        actor.add_range(&reader, 0, Some(4), true, 61, reply);
 
-        for attempt in 1..=3 {
+        for attempt in 1..=MAX_LOCAL_STORAGE_ERRORS {
             let raw = next_message(&mut r0, MSG_REQUEST).await;
             let req_wire: Request = decode(raw).unwrap();
             assert_ne!(req_wire.id, 0, "must not send a conflict probe");
-            assert_eq!(req_wire.block.unwrap().index, 0);
-
-            let req = actor.on_request_roundtrip(&reader, req_wire.id).unwrap();
-            actor.after_verify(
-                &reader,
-                p0,
-                Some(req_wire.id),
-                Some(req),
-                Data::default(),
-                Err(CoreError::Storage(crate::storage::StorageError::Rocks(
-                    "disk full".into(),
-                ))),
-            );
+            let mut answer = writer
+                .proof_for(
+                    &ProofRequest {
+                        block: req_wire.block,
+                        ..Default::default()
+                    },
+                    false,
+                )
+                .unwrap();
+            answer.request = req_wire.id;
+            actor
+                .handle(
+                    &reader,
+                    Cmd::Wire {
+                        peer: p0,
+                        msg: Wire::Data(Box::new(answer)),
+                    },
+                )
+                .await;
             assert!(
                 !actor.peer(p0).unwrap().paused,
-                "peer must remain unpaused after local storage error attempt {attempt}"
+                "peer must stay unpaused on local storage error attempt {attempt}"
             );
-            if attempt < 3 {
+            if attempt < MAX_LOCAL_STORAGE_ERRORS {
                 assert!(
-                    rx0.try_recv().is_err(),
-                    "waiter must retry before hitting bound on attempt {attempt}"
+                    rx.try_recv().is_err(),
+                    "range must retry before bound on attempt {attempt}"
                 );
             }
         }
 
-        let err = rx0
+        let err = rx
             .try_recv()
-            .expect("waiter must receive storage error once retry bound is reached")
-            .expect_err("persistent local storage error must fail waiter");
+            .expect("range download must fail once local storage error bound is reached")
+            .expect_err("persistent write failure must fail range download");
         assert!(
-            err.is_local_storage_error(),
-            "expected local storage error, got: {err:?}"
+            matches!(err, CoreError::Storage(_)),
+            "expected CoreError::Storage, got: {err:?}"
         );
+        assert!(actor.ranges.is_empty(), "range must be removed at bound");
+        assert!(actor.blocks.is_empty(), "blocks must be cleared at bound");
         assert!(
-            !actor.blocks.contains_key(&0),
-            "block 0 request must be removed after failing at bound"
+            actor.inflight.idle(),
+            "no further requests may be scheduled after failing at bound"
         );
         while let Ok(ev) = events.try_recv() {
             assert!(
