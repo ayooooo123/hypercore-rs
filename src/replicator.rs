@@ -2431,7 +2431,7 @@ impl Actor {
         m: &Request,
         proof: Result<Option<Data>, CoreError>,
     ) {
-        let fork = core.fork();
+        let (fork, tree_length) = (core.fork(), core.length());
         let Some(p) = self.peer_mut(id) else { return };
         if p.remote_requests.get(&m.id).is_none_or(|e| e.0 != seq) {
             return; // cancelled meanwhile
@@ -2439,7 +2439,11 @@ impl Actor {
         p.remote_requests.remove(&m.id);
         let request = m.id;
         let proof = match proof {
-            Err(err) if err.is_locally_unavailable_for_proof() => Ok(None),
+            Err(err)
+                if err.is_locally_unavailable_for_proof(tree_length, m.hash.map(|h| h.index)) =>
+            {
+                Ok(None)
+            }
             other => other,
         };
         match proof {
@@ -4116,6 +4120,7 @@ async fn forward(
             }
             Event::Message(m) => match decode_wire(m.kind, m.data.clone()) {
                 Ok(Some(msg)) => {
+                    // shortcut: a snapshot may count one reply as both inflight and processing for an instant; counters are advisory, add a lock only if a caller needs exact totals
                     if matches!(msg, Wire::Data(_)) {
                         stats
                             .processing

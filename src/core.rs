@@ -77,13 +77,22 @@ impl CoreError {
 
     /// Whether a proof-generation failure reflects local unavailability (e.g. a concurrent
     /// `clear()` removing a block/node, or a local storage error) rather than a malformed
-    /// peer request.
-    pub(crate) fn is_locally_unavailable_for_proof(&self) -> bool {
+    /// peer request. Out-of-tree `MissingNode` or hash indices remain invalid peer requests.
+    pub(crate) fn is_locally_unavailable_for_proof(
+        &self,
+        tree_length: u64,
+        hash_index: Option<u64>,
+    ) -> bool {
+        let head = tree_length.saturating_mul(2);
+        let in_tree = |idx: u64| idx < head && crate::flat_tree::right_span(idx) < head;
         self.is_local_storage_error()
-            || matches!(
-                self,
-                Self::NotFound | Self::Merkle(MerkleError::MissingNode(_))
-            )
+            || match self {
+                Self::NotFound => true,
+                Self::Merkle(MerkleError::MissingNode(idx)) => {
+                    in_tree(*idx) && hash_index.is_none_or(in_tree)
+                }
+                _ => false,
+            }
     }
 }
 
