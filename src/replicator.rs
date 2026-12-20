@@ -143,6 +143,7 @@ enum Cmd {
         peer: PeerId,
         seq: u64,
         request: Request,
+        tree_length: u64,
         proof: Box<Result<Data, CoreError>>,
     },
     /// The not-downloading linger of this generation ran out.
@@ -221,37 +222,86 @@ pub struct PeerStats {
 /// The live counters behind one [`PeerStats`]. The actor and the channel reader update them;
 /// readers never wait on the actor, which may be busy verifying the very data they count.
 ///
-/// `unanswered` holds the exact set of request IDs sent to this peer that have neither been
-/// answered on the wire nor cancelled by the actor. Both [`forward`] (on reply receipt) and
-/// the actor (on cancel/roundtrip) remove `rid` idempotently, so a late reply for an already
-/// cancelled request is a no-op and never hides another genuinely unanswered request.
+/// `packed` stores `inflight` in the high 32 bits and `data_processing` in the low 32 bits,
+/// so [`PeerCounters::snapshot`] reads a consistent pair in one atomic load and
+/// [`PeerCounters::on_reply`] hands off an answered `Data` reply in one atomic operation.
+/// `unanswered` tracks the exact set of unanswered request IDs so late replies for already
+/// cancelled requests never decrement `inflight` twice.
 #[derive(Default)]
 struct PeerCounters {
     remote_public_key: Option<[u8; 32]>,
     unanswered: Mutex<HashSet<ReqId>>,
-    processing: std::sync::atomic::AtomicUsize,
+    packed: std::sync::atomic::AtomicU64,
 }
 
 impl PeerCounters {
+    const INFLIGHT_SHIFT: u32 = 32;
+    const INFLIGHT_UNIT: u64 = 1u64 << Self::INFLIGHT_SHIFT;
+    const PROCESSING_MASK: u64 = u32::MAX as u64;
+
     fn mark_sent(&self, rid: ReqId) {
-        self.unanswered
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(rid);
+        let mut set = self.unanswered.lock().unwrap_or_else(|e| e.into_inner());
+        if set.insert(rid) {
+            self.packed
+                .fetch_add(Self::INFLIGHT_UNIT, std::sync::atomic::Ordering::AcqRel);
+        }
     }
 
     fn mark_resolved(&self, rid: ReqId) {
-        self.unanswered
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&rid);
+        let mut set = self.unanswered.lock().unwrap_or_else(|e| e.into_inner());
+        if set.remove(&rid) {
+            self.packed
+                .fetch_sub(Self::INFLIGHT_UNIT, std::sync::atomic::Ordering::AcqRel);
+        }
     }
 
-    fn inflight(&self) -> usize {
-        self.unanswered
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .len()
+    fn on_reply(&self, rid: Option<ReqId>, is_data: bool) {
+        let mut set = self.unanswered.lock().unwrap_or_else(|e| e.into_inner());
+        let removed = rid.is_some_and(|id| set.remove(&id));
+        match (removed, is_data) {
+            (true, true) => {
+                // Atomically move 1 from inflight (high 32) to data_processing (low 32):
+                // -2^32 + 1 == 1u64.wrapping_sub(INFLIGHT_UNIT).
+                self.packed.fetch_add(
+                    1u64.wrapping_sub(Self::INFLIGHT_UNIT),
+                    std::sync::atomic::Ordering::AcqRel,
+                );
+            }
+            (true, false) => {
+                self.packed
+                    .fetch_sub(Self::INFLIGHT_UNIT, std::sync::atomic::Ordering::AcqRel);
+            }
+            (false, true) => {
+                self.packed
+                    .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            }
+            (false, false) => {}
+        }
+    }
+
+    fn data_done(&self, n: usize) {
+        use std::sync::atomic::Ordering::{AcqRel, Acquire};
+        let n = n as u64;
+        let mut cur = self.packed.load(Acquire);
+        loop {
+            let processing = cur & Self::PROCESSING_MASK;
+            let next = (cur & !Self::PROCESSING_MASK) | processing.saturating_sub(n);
+            match self
+                .packed
+                .compare_exchange_weak(cur, next, AcqRel, Acquire)
+            {
+                Ok(_) => break,
+                Err(observed) => cur = observed,
+            }
+        }
+    }
+
+    fn snapshot(&self) -> (usize, usize) {
+        let raw = self.packed.load(std::sync::atomic::Ordering::Acquire);
+        (
+            (raw >> Self::INFLIGHT_SHIFT) as usize,
+            (raw & Self::PROCESSING_MASK) as usize,
+        )
     }
 }
 
@@ -477,14 +527,16 @@ impl Replicator {
     /// The peers replicating this core now, with their requests in flight and data in
     /// processing. Reads shared counters, so it answers while the actor is busy.
     pub(crate) fn peer_stats(&self) -> Vec<PeerStats> {
-        use std::sync::atomic::Ordering::Acquire;
         let board = self.board.lock().unwrap_or_else(|e| e.into_inner());
         board
             .values()
-            .map(|peer| PeerStats {
-                remote_public_key: peer.remote_public_key,
-                inflight: peer.inflight(),
-                data_processing: peer.processing.load(Acquire),
+            .map(|peer| {
+                let (inflight, data_processing) = peer.snapshot();
+                PeerStats {
+                    remote_public_key: peer.remote_public_key,
+                    inflight,
+                    data_processing,
+                }
             })
             .collect()
     }
@@ -960,7 +1012,7 @@ impl Actor {
                     let stats = self.peer(peer).map(|p| p.stats.clone());
                     self.on_data_batch(&core, batch).await;
                     if let Some(stats) = stats {
-                        data_done(&stats, done);
+                        stats.data_done(done);
                     }
                     continue;
                 }
@@ -1012,7 +1064,7 @@ impl Actor {
                     .flatten();
                 self.on_wire(core, peer, msg).await;
                 if let Some(stats) = stats {
-                    data_done(&stats, 1);
+                    stats.data_done(1);
                 }
             }
             Cmd::Closed { peer, remote } => self.on_close(core, peer, remote),
@@ -1027,13 +1079,14 @@ impl Actor {
                 peer,
                 seq,
                 request,
+                tree_length,
                 proof,
             } => {
                 if let Some(p) = self.peer_mut(peer)
                     && p.proving == Some(seq)
                 {
                     p.proving = None;
-                    self.answer_request(core, peer, seq, &request, (*proof).map(Some));
+                    self.answer_request(core, peer, seq, &request, tree_length, (*proof).map(Some));
                     self.handle_requests(core, peer);
                 }
             }
@@ -2389,15 +2442,16 @@ impl Actor {
     /// Answers `m` at once, or starts building its proof on a blocking thread (true); the
     /// proof comes back as `Cmd::Proof`.
     fn handle_request(&mut self, core: &Core, id: PeerId, seq: u64, m: Request) -> bool {
-        let (fork, has_block) = {
+        let (fork, tree_length, has_block) = {
             let st = core.state();
             (
                 st.tree.fork,
+                st.tree.length,
                 m.block.is_some_and(|b| st.bitfield.get(b.index)),
             )
         };
         if m.fork != fork || (m.block.is_some() && !has_block) {
-            self.answer_request(core, id, seq, &m, Ok(None));
+            self.answer_request(core, id, seq, &m, tree_length, Ok(None));
             return false;
         }
         let Some(p) = self.peer_mut(id) else {
@@ -2412,11 +2466,12 @@ impl Actor {
                 seek: m.seek,
                 upgrade: m.upgrade,
             };
-            let proof = core.proof_for(&req, m.manifest);
+            let (tree_length, proof) = core.proof_for_with_length(&req, m.manifest);
             let _ = tx.send(Cmd::Proof {
                 peer: id,
                 seq,
                 request: m,
+                tree_length,
                 proof: Box::new(proof),
             });
         });
@@ -2429,9 +2484,10 @@ impl Actor {
         id: PeerId,
         seq: u64,
         m: &Request,
+        tree_length: u64,
         proof: Result<Option<Data>, CoreError>,
     ) {
-        let (fork, tree_length) = (core.fork(), core.length());
+        let fork = core.fork();
         let Some(p) = self.peer_mut(id) else { return };
         if p.remote_requests.get(&m.id).is_none_or(|e| e.0 != seq) {
             return; // cancelled meanwhile
@@ -4035,25 +4091,6 @@ fn clamp_range(core: &Core, r: &mut RangeReq) {
     }
 }
 
-/// Saturating atomic subtraction using compare_exchange (compatible with MSRV 1.90 without
-/// deprecated `fetch_update`).
-fn atomic_saturating_sub(counter: &std::sync::atomic::AtomicUsize, n: usize) {
-    use std::sync::atomic::Ordering::{AcqRel, Acquire};
-    let mut cur = counter.load(Acquire);
-    loop {
-        let next = cur.saturating_sub(n);
-        match counter.compare_exchange_weak(cur, next, AcqRel, Acquire) {
-            Ok(_) => break,
-            Err(observed) => cur = observed,
-        }
-    }
-}
-
-/// `peer.dataProcessing--` for `n` data messages the actor handled.
-fn data_done(stats: &PeerCounters, n: usize) {
-    atomic_saturating_sub(&stats.processing, n);
-}
-
 /// Ensures every exit from [`forward`] (normal close, EOF, decode error, cancellation, or
 /// panic) removes this peer's counters from `board` and delivers [`Cmd::Closed`] exactly once.
 struct ForwardTeardown {
@@ -4120,20 +4157,13 @@ async fn forward(
             }
             Event::Message(m) => match decode_wire(m.kind, m.data.clone()) {
                 Ok(Some(msg)) => {
-                    // shortcut: a snapshot may count one reply as both inflight and processing for an instant; counters are advisory, add a lock only if a caller needs exact totals
-                    if matches!(msg, Wire::Data(_)) {
-                        stats
-                            .processing
-                            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-                    }
+                    let is_data = matches!(msg, Wire::Data(_));
                     let reply_rid = match &msg {
                         Wire::Data(d) if d.request > 0 => Some(d.request),
                         Wire::NoData(m) if m.request > 0 => Some(m.request),
                         _ => None,
                     };
-                    if let Some(rid) = reply_rid {
-                        stats.mark_resolved(rid);
-                    }
+                    stats.on_reply(reply_rid, is_data);
                     if tx.send(Cmd::Wire { peer, msg }).is_err() {
                         break;
                     }
@@ -4946,14 +4976,16 @@ mod tests {
         let rid = actor
             .send_request(&core, block_req(0, 0))
             .expect("sent req");
+        let stats = rep.peer_stats();
         assert_eq!(
-            rep.peer_stats(),
+            stats,
             vec![PeerStats {
                 remote_public_key: Some(peer_key),
                 inflight: 1,
                 data_processing: 0,
             }]
         );
+        assert!(stats[0].inflight + stats[0].data_processing <= 1);
 
         // Remote sends the Data reply matching `rid`. Do NOT run actor.handle() yet so
         // the reply sits queued in `rx` (modeling an actor busy on a slow storage commit).
@@ -4987,17 +5019,20 @@ mod tests {
             }],
             "queued reply must transition from inflight to data_processing without double-counting"
         );
+        assert!(stats[0].inflight + stats[0].data_processing <= 1);
 
         // Once the actor processes the reply, both counters return to 0.
         actor.handle(&core, queued).await;
+        let stats = rep.peer_stats();
         assert_eq!(
-            rep.peer_stats(),
+            stats,
             vec![PeerStats {
                 remote_public_key: Some(peer_key),
                 inflight: 0,
                 data_processing: 0,
             }]
         );
+        assert!(stats[0].inflight + stats[0].data_processing <= 1);
 
         // Two requests inflight, one answered with Data and queued, one still unanswered:
         // visible inflight must be 1 (only the unanswered one) and data_processing must be 1.
@@ -5424,7 +5459,7 @@ mod tests {
             .insert(req.id, (seq, req.clone()));
 
         core.clear(0, 1).await.unwrap();
-        let proof_result = core.proof_for(
+        let (tree_length, proof_result) = core.proof_for_with_length(
             &ProofRequest {
                 block: req.block,
                 hash: req.hash,
@@ -5438,7 +5473,7 @@ mod tests {
             "cleared block must fail proof_for with NotFound or MissingNode"
         );
 
-        actor.answer_request(&core, id, seq, &req, proof_result.map(Some));
+        actor.answer_request(&core, id, seq, &req, tree_length, proof_result.map(Some));
 
         assert_eq!(
             actor.peer(id).unwrap().invalid_requests,
@@ -6677,7 +6712,7 @@ mod tests {
             .remote_requests
             .insert(req.id, (seq, req.clone()));
 
-        let proof_result = core.proof_for(
+        let (tree_length, proof_result) = core.proof_for_with_length(
             &ProofRequest {
                 hash: req.hash,
                 ..Default::default()
@@ -6692,7 +6727,7 @@ mod tests {
             "expected MissingNode(6) for out-of-tree hash request, got: {proof_result:?}"
         );
 
-        actor.answer_request(&core, id, seq, &req, proof_result.map(Some));
+        actor.answer_request(&core, id, seq, &req, tree_length, proof_result.map(Some));
 
         assert_eq!(
             actor.peer(id).unwrap().invalid_requests,

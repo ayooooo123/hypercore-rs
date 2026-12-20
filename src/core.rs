@@ -1549,8 +1549,13 @@ impl Core {
 
     // Replication
 
-    /// Generates the proof (with block value and manifest) answering `req`.
-    pub(crate) fn proof_for(&self, req: &ProofRequest, with_manifest: bool) -> Result<Data> {
+    /// Generates the proof (with block value and manifest) answering `req`, returning the
+    /// tree length snapshot used during proof generation alongside the result.
+    pub(crate) fn proof_for_with_length(
+        &self,
+        req: &ProofRequest,
+        with_manifest: bool,
+    ) -> (u64, Result<Data>) {
         let (tree, manifest) = {
             let st = self.state();
             (
@@ -1560,16 +1565,25 @@ impl Core {
                     .flatten(),
             )
         };
-        let mut data = merkle::proof(&tree, &self.inner.storage, req)?;
-        if let Some(b) = data.block.as_mut() {
-            b.value = self
-                .inner
-                .storage
-                .get_block(b.index)?
-                .ok_or(CoreError::NotFound)?;
-        }
-        data.manifest = manifest;
-        Ok(data)
+        let length = tree.length;
+        let proof = (|| {
+            let mut data = merkle::proof(&tree, &self.inner.storage, req)?;
+            if let Some(b) = data.block.as_mut() {
+                b.value = self
+                    .inner
+                    .storage
+                    .get_block(b.index)?
+                    .ok_or(CoreError::NotFound)?;
+            }
+            data.manifest = manifest;
+            Ok(data)
+        })();
+        (length, proof)
+    }
+
+    /// Generates the proof (with block value and manifest) answering `req`.
+    pub(crate) fn proof_for(&self, req: &ProofRequest, with_manifest: bool) -> Result<Data> {
+        self.proof_for_with_length(req, with_manifest).1
     }
 
     /// `core.verify`: checks a remote proof and stores what it carries.
