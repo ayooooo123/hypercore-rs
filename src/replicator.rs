@@ -3738,9 +3738,12 @@ impl Actor {
         let mut i = 0;
         while i < self.seeks.len() {
             let s = &self.seeks[i];
-            let res = {
+            let (res, window) = {
                 let st = core.state();
-                merkle::seek(&st.tree, core.storage(), s.bytes, s.padding)
+                (
+                    merkle::seek(&st.tree, core.storage(), s.bytes, s.padding),
+                    merkle::seek_window(&st.tree, s.bytes, s.padding),
+                )
             };
             match res {
                 Ok(Some(merkle::Seek::Need { start, end })) => {
@@ -3748,7 +3751,14 @@ impl Actor {
                     self.seeks[i].end = end;
                     i += 1;
                 }
-                Ok(None) if core.length() == 0 => i += 1,
+                // Still at or past the local byte length (JS `ByteSeeker.update()` returns
+                // `null`): keep waiting for a longer peer tree to upgrade us, refreshing
+                // `start`/`end` in case local length changed (e.g. a partial upgrade or truncate).
+                Ok(None) => {
+                    self.seeks[i].start = window.0;
+                    self.seeks[i].end = window.1;
+                    i += 1;
+                }
                 other => {
                     let s = self.seeks.swap_remove(i);
                     self.drop_handle_wants(core, Handle::Seek(s.id));
@@ -6314,6 +6324,179 @@ mod tests {
         assert!(
             saw_verify_err,
             "genuinely incomplete combined hash+seek proof must still emit CoreEvent::VerificationError"
+        );
+
+        a.destroy();
+    }
+
+    #[tokio::test]
+    async fn pending_seek_beyond_local_length_survives_unrelated_clear_until_peer_upgrade() {
+        // Reader starts at non-zero length 2 (8 bytes total) with block 0 locally present.
+        // A pending `seek(13, true)` (into block 3, offset 1) is beyond local length 2.
+        // An unrelated local `clear(0, 1)` triggers `Cmd::Cleared` before the peer upgrades
+        // the tree to length 4: the pending seek MUST remain pending (NOT resolve with false/None)
+        // and then resolve once the peer's upgrade+seek reply arrives.
+        let (_wdir4, writer4) = writer_core(53, &[b"aaaa", b"bbbb", b"cccc", b"dddd"]).await;
+        let (_wdir2, writer2) = writer_core(53, &[b"aaaa", b"bbbb"]).await;
+        let rdir = tempfile::tempdir().unwrap();
+        let rstore = crate::storage::Store::open(rdir.path()).unwrap();
+        let reader = Core::open(
+            &rstore,
+            crate::CoreOptions {
+                key: Some(*writer4.key()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let init = writer2
+            .proof_for(
+                &ProofRequest {
+                    block: Some(RequestBlock { index: 0, nodes: 1 }),
+                    upgrade: Some(RequestUpgrade {
+                        start: 0,
+                        length: 2,
+                    }),
+                    ..Default::default()
+                },
+                true,
+            )
+            .unwrap();
+        reader.verify(init, None).await.unwrap();
+        assert_eq!(reader.length(), 2);
+        assert!(reader.has(0));
+
+        let (mut actor, _rx) = test_actor(&reader);
+        let (id, a, mut remote) = add_peer(&mut actor, &reader, [0xa6; 32]);
+        actor.peer_mut(id).unwrap().remote_supports_seeks = true;
+        // Peer initially matches reader at length 2.
+        actor
+            .handle(
+                &reader,
+                Cmd::Wire {
+                    peer: id,
+                    msg: Wire::Sync(Sync {
+                        fork: 0,
+                        length: 2,
+                        remote_length: 2,
+                        downloading: true,
+                        uploading: true,
+                        can_upgrade: true,
+                        has_manifest: true,
+                        allow_push: false,
+                    }),
+                },
+            )
+            .await;
+
+        // Register a pending seek for byte 13 (beyond current 8-byte tree, window = (2, 0)).
+        let (reply_tx, mut reply_rx) = oneshot::channel();
+        actor
+            .handle(
+                &reader,
+                Cmd::Seek {
+                    bytes: 13,
+                    padding: 0,
+                    start: 2,
+                    end: 0,
+                    waiter: 40,
+                    reply: reply_tx,
+                },
+            )
+            .await;
+        assert_eq!(actor.seeks.len(), 1);
+        assert!(reply_rx.try_recv().is_err());
+
+        // Perform an unrelated local clear(0, 1) and deliver Cmd::Cleared to the actor.
+        reader.clear(0, 1).await.unwrap();
+        actor
+            .handle(
+                &reader,
+                Cmd::Cleared {
+                    start: 0,
+                    length: 1,
+                },
+            )
+            .await;
+
+        // Pending seek beyond local length MUST NOT have been dropped or resolved with false!
+        assert_eq!(
+            actor.seeks.len(),
+            1,
+            "unrelated Cmd::Cleared must not drop a pending seek beyond local length"
+        );
+        assert!(
+            reply_rx.try_recv().is_err(),
+            "unrelated Cmd::Cleared must not finish a pending seek beyond local length with None"
+        );
+
+        // Now the peer announces length 4: actor sends upgrade+seek request; peer answers.
+        actor
+            .handle(
+                &reader,
+                Cmd::Wire {
+                    peer: id,
+                    msg: Wire::Sync(Sync {
+                        fork: 0,
+                        length: 4,
+                        remote_length: 2,
+                        downloading: true,
+                        uploading: true,
+                        can_upgrade: true,
+                        has_manifest: true,
+                        allow_push: false,
+                    }),
+                },
+            )
+            .await;
+
+        let raw_req = next_message(&mut remote, MSG_REQUEST).await;
+        let req: Request = decode(raw_req).unwrap();
+        assert_eq!(
+            req.upgrade,
+            Some(RequestUpgrade {
+                start: 2,
+                length: 2,
+            })
+        );
+        assert_eq!(
+            req.seek,
+            Some(RequestSeek {
+                bytes: 13,
+                padding: 0,
+            })
+        );
+
+        let mut answer = writer4
+            .proof_for(
+                &ProofRequest {
+                    upgrade: req.upgrade,
+                    seek: req.seek,
+                    ..Default::default()
+                },
+                false,
+            )
+            .unwrap();
+        answer.request = req.id;
+
+        actor
+            .handle(
+                &reader,
+                Cmd::Wire {
+                    peer: id,
+                    msg: Wire::Data(Box::new(answer)),
+                },
+            )
+            .await;
+
+        assert!(
+            reply_rx.try_recv().unwrap().unwrap(),
+            "seek must resolve to found=true after peer upgrade"
+        );
+        let st = reader.state();
+        assert_eq!(
+            merkle::seek(&st.tree, reader.storage(), 13, 0).unwrap(),
+            Some(merkle::Seek::Found(3, 1))
         );
 
         a.destroy();

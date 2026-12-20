@@ -320,6 +320,60 @@ async fn seek_past_the_local_length_waits_for_a_peer() {
     assert_eq!(got, blocks[2]);
 }
 
+/// A pending `seek(bytes, true)` beyond the current local tree length must not resolve early
+/// to `None` when an unrelated local `clear()` runs before a longer peer tree upgrades the core.
+#[tokio::test]
+async fn seek_beyond_local_length_survives_unrelated_local_clear_and_resolves_on_upgrade() {
+    let (da, db) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (sa, sb) = (
+        Store::open(da.path()).unwrap(),
+        Store::open(db.path()).unwrap(),
+    );
+    let a = writer(&sa, 12);
+    let initial: Vec<Vec<u8>> = (0..2u8).map(|i| vec![i; 1000]).collect();
+    a.append(&initial).await.unwrap();
+    let b = reader(&sb, a.key());
+    let _session = b.session(true);
+    let (ma, mb) = link();
+    a.replicate(&ma);
+    b.replicate(&mb);
+
+    // Sync reader `b` to length 2 (2000 bytes) with block 0 stored locally.
+    let got0 = timeout(T, b.get(0, GetOptions::default()))
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(got0, initial[0]);
+    assert_eq!(b.length(), 2);
+
+    // Start a waiting seek past `b`'s current 2000-byte tree (into block 4, offset 500).
+    let b_seek = b.clone();
+    let seek_task = tokio::spawn(async move { b_seek.seek(4500, true).await });
+
+    // Wait until the seek is queued in `b`'s replicator, then clear unrelated local block 0.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    b.clear(0, 1).await.unwrap();
+    // Let Cmd::Cleared process on the replicator actor before the peer appends.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(
+        !seek_task.is_finished(),
+        "unrelated local clear must not finish a pending seek beyond local length with None"
+    );
+
+    // Now the peer appends 4 more blocks (total 6 blocks / 6000 bytes); the pending seek must
+    // receive the upgrade and resolve to block 4, offset 500.
+    let more: Vec<Vec<u8>> = (2..6u8).map(|i| vec![i; 1000]).collect();
+    a.append(&more).await.unwrap();
+
+    let pos = timeout(T, seek_task)
+        .await
+        .expect("seek resolves once peer upgrades")
+        .unwrap()
+        .unwrap();
+    assert_eq!(pos, Some((4, 500)));
+}
+
 /// A download reports the peer that served the block, as JS's `from.remotePublicKey` does, so a
 /// node can answer `isSourcePeer`.
 #[tokio::test]
