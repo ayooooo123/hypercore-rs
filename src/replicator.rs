@@ -2600,9 +2600,6 @@ impl Actor {
         if reorg {
             if let Err(e) = self.on_reorg_data(core, id, rid, &data).await {
                 self.unmark_block_request(core, req.as_ref(), &data);
-                if let (Some(rid), Some(req)) = (rid, req.as_ref()) {
-                    self.clear_request(core, rid, req);
-                }
                 if !e.is_local_storage_error() {
                     let from = self.peer(id).and_then(|p| p.remote_public_key);
                     core.emit(CoreEvent::VerificationError {
@@ -2613,6 +2610,7 @@ impl Actor {
                 if let Some(p) = self.peer_mut(id) {
                     p.paused = true;
                 }
+                self.on_no_data_inner(core, id, rid, req.as_ref(), 0);
             } else {
                 // The peer's fork proof slot is free: ask for a newer fork it announced.
                 self.update_fork(core, id);
@@ -2645,16 +2643,15 @@ impl Actor {
             Ok(None) => self.on_no_data_inner(core, id, rid, req.as_ref(), 0),
             Err(e) => {
                 self.unmark_block_request(core, req.as_ref(), &data);
-                // JS `WRITE_FAILED`: a local storage fault is not the peer's; stop pulling,
-                // but still detach the freed wire request ID from pending trackers so ID reuse
-                // cannot cross-cancel an unrelated request.
+                // JS `WRITE_FAILED`: a local storage fault is not the peer's; pause this peer
+                // without emitting VerificationError or conflict-probing it, then clear tracking
+                // and schedule any remaining eligible peers so a transient local read error
+                // does not strand the waiter.
                 if e.is_local_storage_error() {
-                    if let (Some(rid), Some(req)) = (rid, req.as_ref()) {
-                        self.clear_request(core, rid, req);
-                    }
                     if let Some(p) = self.peer_mut(id) {
                         p.paused = true;
                     }
+                    self.on_no_data_inner(core, id, rid, req.as_ref(), 0);
                     return;
                 }
                 // A concurrent local `clear()` can delete a tree node we already held when
