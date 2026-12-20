@@ -6854,20 +6854,40 @@ mod tests {
             )
             .await;
 
-        // Partial upgrade to length 2 on fork 0: seek is still beyond byte_length (8), so
-        // `update_seeks` refreshes the kept window to `(start=2, end=0)`.
-        let upgrade2 = writer
+        // Peer announces fork 0 length 2: actor sends an upgrade+seek request; peer answers.
+        // Seek is still beyond byte_length (8), so `update_seeks` keeps the seek with
+        // refreshed window `(start=2, end=0)`.
+        actor
+            .handle(
+                &reader,
+                Cmd::Wire {
+                    peer: id,
+                    msg: Wire::Sync(Sync {
+                        fork: 0,
+                        length: 2,
+                        remote_length: 0,
+                        downloading: true,
+                        uploading: true,
+                        can_upgrade: true,
+                        has_manifest: true,
+                        allow_push: false,
+                    }),
+                },
+            )
+            .await;
+        let raw_req = next_message(&mut remote, MSG_REQUEST).await;
+        let req2: Request = decode(raw_req).unwrap();
+        let mut upgrade2 = writer
             .proof_for(
                 &ProofRequest {
-                    upgrade: Some(RequestUpgrade {
-                        start: 0,
-                        length: 2,
-                    }),
+                    upgrade: req2.upgrade,
+                    seek: req2.seek,
                     ..Default::default()
                 },
-                true,
+                req2.manifest,
             )
             .unwrap();
+        upgrade2.request = req2.id;
         actor
             .handle(
                 &reader,
