@@ -631,7 +631,6 @@ struct BlockReq {
     inflight: Vec<ReqId>,
     queued: bool,
     hotswap: Option<(usize, usize)>,
-    local_storage_errors: u8,
     waiters: Vec<(WaiterId, oneshot::Sender<Result<Bytes, CoreError>>)>,
 }
 
@@ -639,7 +638,6 @@ struct UpgradeReq {
     fork: u64,
     length: u64,
     inflight: Vec<ReqId>,
-    local_storage_errors: u8,
     waiters: Vec<(WaiterId, BoolReply)>,
 }
 
@@ -650,7 +648,6 @@ struct SeekReq {
     start: u64,
     end: u64,
     inflight: Vec<ReqId>,
-    local_storage_errors: u8,
     waiters: Vec<(WaiterId, BoolReply)>,
 }
 
@@ -827,6 +824,7 @@ struct Actor {
     last_reopen: Option<std::time::Instant>,
     applying_reorg: bool,
     destroyed: bool,
+    local_storage_errors: u8,
     /// Every live peer's counters, for [`Replicator::peer_stats`].
     board: PeerBoard,
 }
@@ -904,6 +902,7 @@ impl Actor {
             last_reopen: None,
             applying_reorg: false,
             destroyed: false,
+            local_storage_errors: 0,
         }
     }
 
@@ -1078,7 +1077,6 @@ impl Actor {
                     start,
                     end,
                     inflight: vec![],
-                    local_storage_errors: 0,
                     waiters: vec![(waiter, reply)],
                 });
                 self.update_all(core);
@@ -1678,7 +1676,6 @@ impl Actor {
             inflight: vec![],
             queued: false,
             hotswap: None,
-            local_storage_errors: 0,
             waiters: vec![],
         });
         b.waiters.push((waiter, reply));
@@ -1738,7 +1735,6 @@ impl Actor {
             fork,
             length,
             inflight: vec![],
-            local_storage_errors: 0,
             waiters: vec![],
         })
     }
@@ -2623,6 +2619,7 @@ impl Actor {
                 }
                 self.on_no_data_inner(core, id, rid, req.as_ref(), 0);
             } else {
+                self.local_storage_errors = 0;
                 // The peer's fork proof slot is free: ask for a newer fork it announced.
                 self.update_fork(core, id);
             }
@@ -2727,9 +2724,9 @@ impl Actor {
     }
 
     /// Handles a local storage I/O or read-only error during reply verification/commit.
-    /// The peer is NOT paused (it is healthy and must continue serving/downloading). Each
-    /// pending block/seek/upgrade tracks consecutive local storage errors and fails its
-    /// waiters with the storage error at [`MAX_LOCAL_STORAGE_ERRORS`] to prevent endless loops.
+    /// The peer is NOT paused (it is healthy and must continue serving/downloading). After
+    /// [`MAX_LOCAL_STORAGE_ERRORS`] consecutive core-wide storage errors, fails every pending
+    /// block/seek/upgrade/range with the storage error, drops wants, and stops rescheduling.
     fn on_local_storage_error(
         &mut self,
         core: &Core,
@@ -2738,66 +2735,52 @@ impl Actor {
         req: Option<&Req>,
         err: CoreError,
     ) {
-        if let Some(rid) = rid {
-            if let Some(req) = req {
-                if let Some(b) = req.block
-                    && let Some(entry) = self.blocks.get_mut(&b.index)
-                {
-                    entry.local_storage_errors = entry.local_storage_errors.saturating_add(1);
-                    if entry.local_storage_errors >= MAX_LOCAL_STORAGE_ERRORS {
-                        if let Some(mut failed) = self.blocks.remove(&b.index) {
-                            remove_id(&mut failed.inflight, rid);
-                            self.remove_hotswap(&failed);
-                            for (_, w) in failed.waiters {
-                                let _ = w.send(Err(err.clone_local_storage_error()));
-                            }
-                            for other_rid in failed.inflight {
-                                self.cancel_request(core, other_rid);
-                            }
-                            self.drop_handle_wants(core, Handle::Block(b.index));
-                        }
-                        self.unmark_inflight(core, b.index);
-                    }
-                }
-                if req.upgrade.is_some()
-                    && let Some(u) = self.upgrade.as_mut()
-                {
-                    u.local_storage_errors = u.local_storage_errors.saturating_add(1);
-                    if u.local_storage_errors >= MAX_LOCAL_STORAGE_ERRORS
-                        && let Some(mut failed) = self.upgrade.take()
-                    {
-                        remove_id(&mut failed.inflight, rid);
-                        for (_, w) in failed.waiters {
-                            let _ = w.send(Err(err.clone_local_storage_error()));
-                        }
-                        for other_rid in failed.inflight {
-                            self.cancel_request(core, other_rid);
-                        }
-                    }
-                }
-            }
-            let mut si = 0;
-            while si < self.seeks.len() {
-                if self.seeks[si].inflight.contains(&rid) {
-                    self.seeks[si].local_storage_errors =
-                        self.seeks[si].local_storage_errors.saturating_add(1);
-                    if self.seeks[si].local_storage_errors >= MAX_LOCAL_STORAGE_ERRORS {
-                        let mut failed = self.seeks.swap_remove(si);
-                        remove_id(&mut failed.inflight, rid);
-                        self.drop_handle_wants(core, Handle::Seek(failed.id));
-                        for (_, w) in failed.waiters {
-                            let _ = w.send(Err(err.clone_local_storage_error()));
-                        }
-                        for other_rid in failed.inflight {
-                            self.cancel_request(core, other_rid);
-                        }
-                        continue;
-                    }
-                }
-                si += 1;
-            }
+        self.local_storage_errors = self.local_storage_errors.saturating_add(1);
+        if self.local_storage_errors < MAX_LOCAL_STORAGE_ERRORS {
+            self.on_no_data_inner(core, id, rid, req, 0);
+            return;
         }
-        self.on_no_data_inner(core, id, rid, req, 0);
+        self.local_storage_errors = 0;
+        if let (Some(rid), Some(req)) = (rid, req) {
+            self.clear_request(core, rid, req);
+        }
+        let blocks = std::mem::take(&mut self.blocks);
+        let seeks = std::mem::take(&mut self.seeks);
+        let ranges = std::mem::take(&mut self.ranges);
+        let upgrade = self.upgrade.take();
+        self.queued.clear();
+        for (idx, b) in blocks {
+            self.remove_hotswap(&b);
+            for (_, w) in b.waiters {
+                let _ = w.send(Err(err.clone_local_storage_error()));
+            }
+            for other_rid in b.inflight {
+                self.cancel_request(core, other_rid);
+            }
+            self.drop_handle_wants(core, Handle::Block(idx));
+            self.unmark_inflight(core, idx);
+        }
+        let mut bool_waiters = vec![];
+        for s in seeks {
+            for other_rid in s.inflight {
+                self.cancel_request(core, other_rid);
+            }
+            self.drop_handle_wants(core, Handle::Seek(s.id));
+            bool_waiters.extend(s.waiters);
+        }
+        for r in ranges {
+            self.drop_range_wants(core, &r);
+            bool_waiters.extend(r.waiters);
+        }
+        if let Some(u) = upgrade {
+            for other_rid in u.inflight {
+                self.cancel_request(core, other_rid);
+            }
+            bool_waiters.extend(u.waiters);
+        }
+        for (_, w) in bool_waiters {
+            let _ = w.send(Err(err.clone_local_storage_error()));
+        }
     }
 
     fn unmark_block_request(&mut self, core: &Core, req: Option<&Req>, data: &Data) {
@@ -2836,6 +2819,7 @@ impl Actor {
         data: Data,
         upgraded: bool,
     ) {
+        self.local_storage_errors = 0;
         // Core state changed: let peers know before resolving waiters.
         if upgraded {
             self.on_upgrade(core);
@@ -2870,9 +2854,7 @@ impl Actor {
         }
         if let Some(rid) = rid {
             for s in &mut self.seeks {
-                if remove_id(&mut s.inflight, rid) {
-                    s.local_storage_errors = 0;
-                }
+                remove_id(&mut s.inflight, rid);
             }
             for f in &mut self.reorgs {
                 remove_id(&mut f.inflight, rid);
@@ -3591,7 +3573,6 @@ impl Actor {
                 inflight: vec![],
                 queued: false,
                 hotswap: None,
-                local_storage_errors: 0,
                 waiters: vec![],
             });
             // No progress unless a request went out: the caller moves on instead of
@@ -3626,7 +3607,6 @@ impl Actor {
             inflight: vec![],
             queued: false,
             hotswap: None,
-            local_storage_errors: 0,
             waiters: vec![],
         });
         if !b.inflight.is_empty() {
@@ -5646,7 +5626,6 @@ mod tests {
                 inflight: vec![],
                 queued: false,
                 hotswap: None,
-                local_storage_errors: 0,
             },
         );
         let req_b = actor.make_request(&reader, peer_b, false, 1, 2).unwrap();
