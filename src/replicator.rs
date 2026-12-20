@@ -3218,6 +3218,9 @@ impl Actor {
             r.start = r.user_start;
             r.end = r.user_end;
         }
+        if !self.seeks.is_empty() {
+            self.update_seeks(core);
+        }
         self.update_all(core);
     }
 
@@ -3525,7 +3528,7 @@ impl Actor {
             return true;
         }
         let (start, end, sid) = (s.start, s.end, s.id);
-        let len = end - start;
+        let len = end.saturating_sub(start);
         if len == 0 {
             return false;
         }
