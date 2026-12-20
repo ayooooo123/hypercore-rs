@@ -6649,4 +6649,64 @@ mod tests {
         a0.destroy();
         a1.destroy();
     }
+
+    #[tokio::test]
+    async fn out_of_tree_hash_request_penalizes_peer_as_invalid_request() {
+        let (_dir, core) = writer_core(55, &[b"b0", b"b1"]).await;
+        let mut events = core.events();
+        let (mut actor, _rx) = test_actor(&core);
+        let peer_key = [0x95; 32];
+        let (id, a, _remote) = add_peer(&mut actor, &core, peer_key);
+
+        // Tree has 2 blocks (head = 4, valid node indices < 4); node 6 is out of tree.
+        let req = Request {
+            id: 9,
+            fork: core.fork(),
+            hash: Some(RequestBlock { index: 6, nodes: 0 }),
+            ..Default::default()
+        };
+        let seq = actor.next_id();
+        actor
+            .peer_mut(id)
+            .unwrap()
+            .remote_requests
+            .insert(req.id, (seq, req.clone()));
+
+        let proof_result = core.proof_for(
+            &ProofRequest {
+                hash: req.hash,
+                ..Default::default()
+            },
+            false,
+        );
+        assert!(
+            matches!(
+                proof_result,
+                Err(CoreError::Merkle(merkle::MerkleError::MissingNode(6)))
+            ),
+            "expected MissingNode(6) for out-of-tree hash request, got: {proof_result:?}"
+        );
+
+        actor.answer_request(&core, id, seq, &req, proof_result.map(Some));
+
+        assert_eq!(
+            actor.peer(id).unwrap().invalid_requests,
+            1,
+            "out-of-tree hash request must increment invalid_requests"
+        );
+        let mut saw_invalid = false;
+        while let Ok(ev) = events.try_recv() {
+            if let CoreEvent::InvalidRequest { from, count, .. } = ev {
+                assert_eq!(from, Some(peer_key));
+                assert_eq!(count, 1);
+                saw_invalid = true;
+            }
+        }
+        assert!(
+            saw_invalid,
+            "out-of-tree hash request must emit CoreEvent::InvalidRequest"
+        );
+
+        a.destroy();
+    }
 }
