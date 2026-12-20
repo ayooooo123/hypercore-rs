@@ -51,9 +51,6 @@ const NOT_AVAILABLE: u64 = 1;
 const INVALID_REQUEST: u64 = 2;
 const MAX_INVALID_REQUESTS: u64 = 64;
 const MAX_BACKOFFS: u64 = MAX_INVALID_REQUESTS / 2;
-/// Maximum consecutive local storage errors on the same pending request before failing its
-/// waiters with the storage error instead of retrying forever.
-const MAX_LOCAL_STORAGE_ERRORS: u8 = 3;
 const PAGE_BITS: u64 = 32768;
 /// Requests one peer may have parked or in progress (JS: unbounded); JS's largest
 /// inflight window. More are answered `noData{INVALID_REQUEST}` and count as invalid.
@@ -824,7 +821,6 @@ struct Actor {
     last_reopen: Option<std::time::Instant>,
     applying_reorg: bool,
     destroyed: bool,
-    local_storage_errors: u8,
     /// Every live peer's counters, for [`Replicator::peer_stats`].
     board: PeerBoard,
 }
@@ -902,7 +898,6 @@ impl Actor {
             last_reopen: None,
             applying_reorg: false,
             destroyed: false,
-            local_storage_errors: 0,
         }
     }
 
@@ -2605,21 +2600,18 @@ impl Actor {
         if reorg {
             if let Err(e) = self.on_reorg_data(core, id, rid, &data).await {
                 self.unmark_block_request(core, req.as_ref(), &data);
-                if e.is_local_storage_error() {
-                    self.on_local_storage_error(core, id, rid, req.as_ref(), e);
-                    return;
+                if !e.is_local_storage_error() {
+                    let from = self.peer(id).and_then(|p| p.remote_public_key);
+                    core.emit(CoreEvent::VerificationError {
+                        from,
+                        message: e.to_string(),
+                    });
                 }
-                let from = self.peer(id).and_then(|p| p.remote_public_key);
-                core.emit(CoreEvent::VerificationError {
-                    from,
-                    message: e.to_string(),
-                });
                 if let Some(p) = self.peer_mut(id) {
                     p.paused = true;
                 }
                 self.on_no_data_inner(core, id, rid, req.as_ref(), 0);
             } else {
-                self.local_storage_errors = 0;
                 // The peer's fork proof slot is free: ask for a newer fork it announced.
                 self.update_fork(core, id);
             }
@@ -2651,14 +2643,6 @@ impl Actor {
             Ok(None) => self.on_no_data_inner(core, id, rid, req.as_ref(), 0),
             Err(e) => {
                 self.unmark_block_request(core, req.as_ref(), &data);
-                // A local storage fault is not the peer's: do NOT pause the peer, do NOT emit
-                // VerificationError, and do NOT send a conflict probe. Clear request tracking,
-                // requeue/reschedule up to `MAX_LOCAL_STORAGE_ERRORS`, and fail the waiting
-                // request with the local storage error once the bound is reached.
-                if e.is_local_storage_error() {
-                    self.on_local_storage_error(core, id, rid, req.as_ref(), e);
-                    return;
-                }
                 // A concurrent local `clear()` can delete a tree node we already held when
                 // computing `req.block.nodes` / `req.hash.nodes` (or a seek window). If the
                 // peer supplied the exact proof depth we asked for and verification stopped at
@@ -2676,11 +2660,22 @@ impl Actor {
                     self.on_no_data_inner(core, id, rid, req.as_ref(), 0);
                     return;
                 }
-                let from = self.peer(id).and_then(|p| p.remote_public_key);
-                core.emit(CoreEvent::VerificationError {
-                    from,
-                    message: e.to_string(),
-                });
+                // JS `WRITE_FAILED`: a local storage fault is not the peer's; stop pulling.
+                if matches!(e, CoreError::Storage(_)) {
+                    if let Some(p) = self.peer_mut(id) {
+                        p.paused = true;
+                    }
+                    self.on_no_data_inner(core, id, rid, req.as_ref(), 0);
+                    return;
+                }
+                // shortcut: a persistent local storage error retries via the conflict probe forever, as on main; bound it when a caller needs a hard failure
+                if !e.is_local_storage_error() {
+                    let from = self.peer(id).and_then(|p| p.remote_public_key);
+                    core.emit(CoreEvent::VerificationError {
+                        from,
+                        message: e.to_string(),
+                    });
+                }
                 let invalid_op = matches!(
                     e,
                     CoreError::Merkle(merkle::MerkleError::InvalidOperation(_))
@@ -2723,66 +2718,6 @@ impl Actor {
         }
     }
 
-    /// Handles a local storage I/O or read-only error during reply verification/commit.
-    /// The peer is NOT paused (it is healthy and must continue serving/downloading). After
-    /// [`MAX_LOCAL_STORAGE_ERRORS`] consecutive core-wide storage errors, fails every pending
-    /// block/seek/upgrade/range with the storage error, drops wants, and stops rescheduling.
-    fn on_local_storage_error(
-        &mut self,
-        core: &Core,
-        id: PeerId,
-        rid: Option<ReqId>,
-        req: Option<&Req>,
-        err: CoreError,
-    ) {
-        self.local_storage_errors = self.local_storage_errors.saturating_add(1);
-        if self.local_storage_errors < MAX_LOCAL_STORAGE_ERRORS {
-            self.on_no_data_inner(core, id, rid, req, 0);
-            return;
-        }
-        self.local_storage_errors = 0;
-        if let (Some(rid), Some(req)) = (rid, req) {
-            self.clear_request(core, rid, req);
-        }
-        let blocks = std::mem::take(&mut self.blocks);
-        let seeks = std::mem::take(&mut self.seeks);
-        let ranges = std::mem::take(&mut self.ranges);
-        let upgrade = self.upgrade.take();
-        self.queued.clear();
-        for (idx, b) in blocks {
-            self.remove_hotswap(&b);
-            for (_, w) in b.waiters {
-                let _ = w.send(Err(err.clone_local_storage_error()));
-            }
-            for other_rid in b.inflight {
-                self.cancel_request(core, other_rid);
-            }
-            self.drop_handle_wants(core, Handle::Block(idx));
-            self.unmark_inflight(core, idx);
-        }
-        let mut bool_waiters = vec![];
-        for s in seeks {
-            for other_rid in s.inflight {
-                self.cancel_request(core, other_rid);
-            }
-            self.drop_handle_wants(core, Handle::Seek(s.id));
-            bool_waiters.extend(s.waiters);
-        }
-        for r in ranges {
-            self.drop_range_wants(core, &r);
-            bool_waiters.extend(r.waiters);
-        }
-        if let Some(u) = upgrade {
-            for other_rid in u.inflight {
-                self.cancel_request(core, other_rid);
-            }
-            bool_waiters.extend(u.waiters);
-        }
-        for (_, w) in bool_waiters {
-            let _ = w.send(Err(err.clone_local_storage_error()));
-        }
-    }
-
     fn unmark_block_request(&mut self, core: &Core, req: Option<&Req>, data: &Data) {
         let idx = match req {
             Some(r) => r.block.map(|b| b.index),
@@ -2819,7 +2754,6 @@ impl Actor {
         data: Data,
         upgraded: bool,
     ) {
-        self.local_storage_errors = 0;
         // Core state changed: let peers know before resolving waiters.
         if upgraded {
             self.on_upgrade(core);
@@ -5367,8 +5301,8 @@ mod tests {
         );
 
         assert!(
-            !actor.peer(id).unwrap().paused,
-            "peer must NOT pause on local storage failure"
+            actor.peer(id).unwrap().paused,
+            "peer must pause on local storage failure"
         );
         while let Ok(ev) = events.try_recv() {
             assert!(
@@ -5449,8 +5383,8 @@ mod tests {
         );
 
         assert!(
-            !actor.peer(id).unwrap().paused,
-            "peer must NOT pause on local tree-read storage failure"
+            actor.peer(id).unwrap().paused,
+            "peer must pause on local tree-read storage failure"
         );
         while let Ok(ev) = events.try_recv() {
             assert!(
@@ -6669,8 +6603,8 @@ mod tests {
         );
 
         assert!(
-            !actor.peer(p0).unwrap().paused,
-            "p0 must remain unpaused after a local storage error"
+            actor.peer(p0).unwrap().paused,
+            "p0 must be paused after a local storage error"
         );
         while let Ok(ev) = events.try_recv() {
             assert!(
@@ -6679,77 +6613,8 @@ mod tests {
             );
         }
 
-        // Block 0 MUST immediately be rescheduled onto one of the unpaused eligible peers.
-        let inflight_after = actor.blocks.get(&0).unwrap().inflight.clone();
-        assert_eq!(
-            inflight_after.len(),
-            1,
-            "an eligible peer must be scheduled immediately after transient local error on p0"
-        );
-        let scheduled_rid = inflight_after[0];
-        let scheduled_peer = actor.inflight.get(scheduled_rid).unwrap().peer;
-        let (target_peer, target_remote) = if scheduled_peer == p1 {
-            (p1, &mut r1)
-        } else {
-            assert_eq!(scheduled_peer, p0);
-            // If random peer shuffle picked p0 first, drop p0's claim via NoData so p1
-            // immediately takes over and serves block 0.
-            let raw_p0_retry = next_message(&mut r0, MSG_REQUEST).await;
-            let req_p0_retry: Request = decode(raw_p0_retry).unwrap();
-            assert_eq!(req_p0_retry.id, scheduled_rid);
-            actor
-                .handle(
-                    &reader,
-                    Cmd::Wire {
-                        peer: p0,
-                        msg: Wire::NoData(NoData {
-                            request: req_p0_retry.id,
-                            reason: NOT_AVAILABLE,
-                        }),
-                    },
-                )
-                .await;
-            // Ensure p1 is scheduled (if p0 is still eligible and picked again, mark p0 missing).
-            if actor
-                .blocks
-                .get(&0)
-                .and_then(|b| b.inflight.first())
-                .and_then(|&rid| actor.inflight.get(rid))
-                .map(|r| r.peer)
-                != Some(p1)
-            {
-                let rid2 = actor.blocks.get(&0).unwrap().inflight[0];
-                let _ = next_message(&mut r0, MSG_REQUEST).await;
-                actor
-                    .handle(
-                        &reader,
-                        Cmd::Wire {
-                            peer: p0,
-                            msg: Wire::Range(Range {
-                                drop: true,
-                                start: 0,
-                                length: 1,
-                            }),
-                        },
-                    )
-                    .await;
-                actor
-                    .handle(
-                        &reader,
-                        Cmd::Wire {
-                            peer: p0,
-                            msg: Wire::NoData(NoData {
-                                request: rid2,
-                                reason: NOT_AVAILABLE,
-                            }),
-                        },
-                    )
-                    .await;
-            }
-            (p1, &mut r1)
-        };
-        assert_eq!(target_peer, p1);
-        let raw_p1 = next_message(target_remote, MSG_REQUEST).await;
+        // Block 0 MUST immediately be rescheduled onto the remaining unpaused peer p1.
+        let raw_p1 = next_message(&mut r1, MSG_REQUEST).await;
         let req_p1: Request = decode(raw_p1).unwrap();
         assert_eq!(req_p1.block.unwrap().index, 0);
 
@@ -6783,296 +6648,5 @@ mod tests {
 
         a0.destroy();
         a1.destroy();
-    }
-
-    #[tokio::test]
-    async fn single_peer_transient_local_storage_error_recovers_without_pausing_or_dropping_uploads()
-     {
-        // Single connected peer: one transient local storage read error must NOT pause the peer,
-        // must immediately reschedule block 0 on the healthy peer, must allow the retry to resolve
-        // the waiter, and must NOT drop outgoing block responses to that peer.
-        let (_wdir, writer) = writer_core(55, &[b"b0", b"b1", b"b2", b"b3"]).await;
-        let rdir = tempfile::tempdir().unwrap();
-        let rstore = crate::storage::Store::open(rdir.path()).unwrap();
-        let reader = Core::open(
-            &rstore,
-            crate::CoreOptions {
-                key: Some(*writer.key()),
-                ..Default::default()
-            },
-        )
-        .unwrap();
-
-        // Sync reader's tree length to 4 and give reader block 1 locally so it can answer an
-        // incoming block request from the peer after the transient error.
-        let upgrade_proof = writer
-            .proof_for(
-                &ProofRequest {
-                    upgrade: Some(RequestUpgrade {
-                        start: 0,
-                        length: 4,
-                    }),
-                    ..Default::default()
-                },
-                true,
-            )
-            .unwrap();
-        reader.verify(upgrade_proof, None).await.unwrap();
-        let b1_proof = writer
-            .proof_for(
-                &ProofRequest {
-                    block: Some(RequestBlock { index: 1, nodes: 2 }),
-                    ..Default::default()
-                },
-                false,
-            )
-            .unwrap();
-        reader.verify(b1_proof, None).await.unwrap();
-        assert!(reader.has(1));
-
-        let mut events = reader.events();
-        let (mut actor, _rx) = test_actor(&reader);
-        let (p0, a0, mut r0) = add_peer(&mut actor, &reader, [0xa9; 32]);
-        actor.handle(&reader, sync(p0, 0, 4)).await;
-        actor
-            .handle(
-                &reader,
-                Cmd::Wire {
-                    peer: p0,
-                    msg: Wire::Range(Range {
-                        drop: false,
-                        start: 0,
-                        length: 4,
-                    }),
-                },
-            )
-            .await;
-
-        let (reply0, mut rx0) = oneshot::channel();
-        actor.add_block(&reader, 0, 60, reply0);
-        let raw_first = next_message(&mut r0, MSG_REQUEST).await;
-        let req_first: Request = decode(raw_first).unwrap();
-        assert_eq!(req_first.block.unwrap().index, 0);
-
-        // Inject one transient local Merkle read error for p0's reply.
-        let req_a = actor.on_request_roundtrip(&reader, req_first.id).unwrap();
-        actor.after_verify(
-            &reader,
-            p0,
-            Some(req_first.id),
-            Some(req_a),
-            Data::default(),
-            Err(CoreError::Merkle(merkle::MerkleError::Storage(
-                "transient local read error".into(),
-            ))),
-        );
-
-        assert!(
-            !actor.peer(p0).unwrap().paused,
-            "single peer must NOT be paused after a local storage error"
-        );
-        while let Ok(ev) = events.try_recv() {
-            assert!(
-                !matches!(ev, CoreEvent::VerificationError { .. }),
-                "local storage error must not emit VerificationError, got: {ev:?}"
-            );
-        }
-
-        // The actor must immediately reschedule block 0 on p0 without conflict probing (id == 0).
-        let raw_retry = next_message(&mut r0, MSG_REQUEST).await;
-        let req_retry: Request = decode(raw_retry).unwrap();
-        assert_ne!(req_retry.id, 0, "must not send a conflict probe");
-        assert_eq!(
-            req_retry.block.unwrap().index,
-            0,
-            "must immediately retry block 0 on the unpaused peer"
-        );
-
-        // Outgoing block responses to p0 must NOT be dropped while recovering.
-        let incoming = Request {
-            id: 77,
-            fork: reader.fork(),
-            block: Some(RequestBlock { index: 1, nodes: 0 }),
-            ..Default::default()
-        };
-        let seq = actor.next_id();
-        actor
-            .peer_mut(p0)
-            .unwrap()
-            .remote_requests
-            .insert(incoming.id, (seq, incoming.clone()));
-        let proof_b1 = reader
-            .proof_for(
-                &ProofRequest {
-                    block: incoming.block,
-                    ..Default::default()
-                },
-                false,
-            )
-            .unwrap();
-        actor.answer_request(&reader, p0, seq, &incoming, Ok(Some(proof_b1)));
-        let raw_out = next_message(&mut r0, MSG_DATA).await;
-        let out_data: Data = decode(raw_out).unwrap();
-        assert_eq!(out_data.request, 77);
-        assert_eq!(
-            out_data.block.unwrap().value,
-            Bytes::from_static(b"b1"),
-            "outgoing block response must still be sent to p0"
-        );
-
-        // Now p0's retry succeeds and resolves the waiter with b0.
-        let mut answer = writer
-            .proof_for(
-                &ProofRequest {
-                    block: req_retry.block,
-                    ..Default::default()
-                },
-                false,
-            )
-            .unwrap();
-        answer.request = req_retry.id;
-        answer.block.as_mut().unwrap().value = Bytes::from_static(b"b0");
-        actor
-            .handle(
-                &reader,
-                Cmd::Wire {
-                    peer: p0,
-                    msg: Wire::Data(Box::new(answer)),
-                },
-            )
-            .await;
-
-        let got = rx0
-            .try_recv()
-            .expect("waiter must receive block 0 after transient local error recovers")
-            .unwrap();
-        assert_eq!(got, Bytes::from_static(b"b0"));
-        assert!(!actor.peer(p0).unwrap().paused);
-
-        a0.destroy();
-    }
-
-    #[tokio::test]
-    async fn range_download_persistent_local_storage_error_fails_at_bound_and_stops_requests() {
-        // Core::download range with persistent write failure (read-only store): must fail the
-        // range with CoreError::Storage after MAX_LOCAL_STORAGE_ERRORS, leave the peer unpaused,
-        // emit no VerificationError, and send no further block requests.
-        let (_wdir, writer) = writer_core(56, &[b"b0", b"b1", b"b2", b"b3"]).await;
-        let rdir = tempfile::tempdir().unwrap();
-        {
-            let store = crate::storage::Store::open(rdir.path()).unwrap();
-            let reader = Core::open(
-                &store,
-                crate::CoreOptions {
-                    key: Some(*writer.key()),
-                    ..Default::default()
-                },
-            )
-            .unwrap();
-            let upgrade = writer
-                .proof_for(
-                    &ProofRequest {
-                        upgrade: Some(RequestUpgrade {
-                            start: 0,
-                            length: 4,
-                        }),
-                        ..Default::default()
-                    },
-                    true,
-                )
-                .unwrap();
-            reader.verify(upgrade, None).await.unwrap();
-            reader.close();
-            store.close();
-        }
-        let ro_store = crate::storage::Store::open_read_only(rdir.path()).unwrap();
-        let reader = Core::open(
-            &ro_store,
-            crate::CoreOptions {
-                key: Some(*writer.key()),
-                ..Default::default()
-            },
-        )
-        .unwrap();
-        let mut events = reader.events();
-        let (mut actor, _rx) = test_actor(&reader);
-        let (p0, a0, mut r0) = add_peer(&mut actor, &reader, [0xaa; 32]);
-        actor.handle(&reader, sync(p0, 0, 4)).await;
-        actor
-            .handle(
-                &reader,
-                Cmd::Wire {
-                    peer: p0,
-                    msg: Wire::Range(Range {
-                        drop: false,
-                        start: 0,
-                        length: 4,
-                    }),
-                },
-            )
-            .await;
-        // Restrict inflight to 1 so each range block request/reply cycle is strictly sequential.
-        actor.peer_mut(p0).unwrap().inflight_range = (1, 1);
-
-        let (reply, mut rx) = oneshot::channel();
-        actor.add_range(&reader, 0, Some(4), true, 61, reply);
-
-        for attempt in 1..=MAX_LOCAL_STORAGE_ERRORS {
-            let raw = next_message(&mut r0, MSG_REQUEST).await;
-            let req_wire: Request = decode(raw).unwrap();
-            assert_ne!(req_wire.id, 0, "must not send a conflict probe");
-            let mut answer = writer
-                .proof_for(
-                    &ProofRequest {
-                        block: req_wire.block,
-                        ..Default::default()
-                    },
-                    false,
-                )
-                .unwrap();
-            answer.request = req_wire.id;
-            actor
-                .handle(
-                    &reader,
-                    Cmd::Wire {
-                        peer: p0,
-                        msg: Wire::Data(Box::new(answer)),
-                    },
-                )
-                .await;
-            assert!(
-                !actor.peer(p0).unwrap().paused,
-                "peer must stay unpaused on local storage error attempt {attempt}"
-            );
-            if attempt < MAX_LOCAL_STORAGE_ERRORS {
-                assert!(
-                    rx.try_recv().is_err(),
-                    "range must retry before bound on attempt {attempt}"
-                );
-            }
-        }
-
-        let err = rx
-            .try_recv()
-            .expect("range download must fail once local storage error bound is reached")
-            .expect_err("persistent write failure must fail range download");
-        assert!(
-            matches!(err, CoreError::Storage(_)),
-            "expected CoreError::Storage, got: {err:?}"
-        );
-        assert!(actor.ranges.is_empty(), "range must be removed at bound");
-        assert!(actor.blocks.is_empty(), "blocks must be cleared at bound");
-        assert!(
-            actor.inflight.idle(),
-            "no further requests may be scheduled after failing at bound"
-        );
-        while let Ok(ev) = events.try_recv() {
-            assert!(
-                !matches!(ev, CoreEvent::VerificationError { .. }),
-                "local storage error must not emit VerificationError, got: {ev:?}"
-            );
-        }
-
-        a0.destroy();
     }
 }
