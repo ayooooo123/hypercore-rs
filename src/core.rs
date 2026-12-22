@@ -6,8 +6,8 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 use std::time::Duration;
 
+use crate::messages::{Data, Manifest, Node, RequestUpgrade};
 use compact_encoding::Bytes;
-use compact_encoding::hypercore::{Data, Manifest, Node, RequestUpgrade};
 use tokio::sync::{broadcast, watch};
 
 use crate::bitfield::Bitfield;
@@ -172,7 +172,7 @@ impl<T> Drop for AbortOnDrop<T> {
 }
 
 impl NodeStore for CoreStorage {
-    fn node(&self, index: u64) -> merkle::Result<Option<compact_encoding::hypercore::Node>> {
+    fn node(&self, index: u64) -> merkle::Result<Option<crate::messages::Node>> {
         self.get_tree_node(index)
             .map_err(|e| MerkleError::Storage(e.to_string()))
     }
@@ -2348,8 +2348,8 @@ mod feature_tests {
 
     #[tokio::test]
     async fn rebuildable_cache_loses_only_complete_unflushed_batches() {
+        use crate::messages::{RequestBlock, RequestUpgrade};
         use crate::storage::StoreOptions;
-        use compact_encoding::hypercore::{RequestBlock, RequestUpgrade};
         let values = (0..64)
             .map(|i| vec![i as u8; 512 * 1024])
             .collect::<Vec<_>>();
@@ -2527,7 +2527,7 @@ mod feature_tests {
 
     #[tokio::test]
     async fn shared_proofs_commit_each_node_once_without_trusting_a_failed_proof() {
-        use compact_encoding::hypercore::{RequestBlock, RequestUpgrade};
+        use crate::messages::{RequestBlock, RequestUpgrade};
         let dir = tempfile::tempdir().unwrap();
         let source = Store::open(&dir.path().join("source")).unwrap();
         let writer = Core::open(
@@ -2638,7 +2638,7 @@ mod feature_tests {
 
     #[tokio::test]
     async fn hostile_geometry_fails_at_once() {
-        use compact_encoding::hypercore::RequestBlock;
+        use crate::messages::RequestBlock;
         let dir = tempfile::tempdir().unwrap();
         let source = Store::open(&dir.path().join("source")).unwrap();
         let writer = writer_core(&source, 30);
@@ -2704,7 +2704,7 @@ mod feature_tests {
 
     #[tokio::test]
     async fn block_shorter_than_padding_reads_empty() {
-        use compact_encoding::hypercore::RequestBlock;
+        use crate::messages::RequestBlock;
         let dir = tempfile::tempdir().unwrap();
         let source = Store::open(&dir.path().join("source")).unwrap();
         let writer = writer_core(&source, 32);
@@ -2740,7 +2740,7 @@ mod feature_tests {
 
     #[tokio::test]
     async fn replayed_honest_block_and_upgrade_proof_does_not_freeze() {
-        use compact_encoding::hypercore::RequestBlock;
+        use crate::messages::RequestBlock;
         let dir = tempfile::tempdir().unwrap();
         let source = Store::open(&dir.path().join("source")).unwrap();
         let writer = writer_core(&source, 33);
@@ -2835,7 +2835,7 @@ mod feature_tests {
 
     #[tokio::test]
     async fn append_dropped_at_its_first_await_still_commits_memory() {
-        use compact_encoding::hypercore::RequestBlock;
+        use crate::messages::RequestBlock;
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("writer");
         let store = Store::open(&path).unwrap();
@@ -2909,7 +2909,7 @@ mod feature_tests {
 
     #[tokio::test]
     async fn verify_blocks_commits_a_proof_without_a_block() {
-        use compact_encoding::hypercore::RequestBlock;
+        use crate::messages::RequestBlock;
         let dir = tempfile::tempdir().unwrap();
         let source = Store::open(&dir.path().join("source")).unwrap();
         let writer = writer_core(&source, 37);

@@ -4,8 +4,8 @@
 
 use std::sync::LazyLock;
 
+use crate::messages::{Manifest, Node};
 use blake2b_simd::Params;
-use compact_encoding::hypercore::{Manifest, Node};
 use compact_encoding::{Codec, Writer};
 use ed25519_dalek::{Signature, Signer as _, SigningKey, VerifyingKey};
 

@@ -1,9 +1,9 @@
 {
   "name": "hypercore-rs-tree-fixtures",
   "private": true,
-  "description": "Generates ../tree.json (merkle tree, signatures and proofs) from npm hypercore",
+  "description": "Generates ../tree.json (merkle tree, signatures and proofs) and ../messages.json (wire messages) from npm hypercore",
   "scripts": {
-    "gen": "node gen-tree.js > ../tree.json"
+    "gen": "node gen-tree.js > ../tree.json && node gen-messages.js > ../messages.json"
   },
   "dependencies": {
     "compact-encoding": "3.5.2",

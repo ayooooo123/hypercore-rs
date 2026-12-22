@@ -3,13 +3,13 @@
 
 use std::collections::HashMap;
 
-use compact_encoding::hypercore::{
-    Data, Manifest, MultiSignatureV1, MultisigInput, Node, RequestBlock, RequestSeek,
-    RequestUpgrade,
-};
 use compact_encoding::{Bytes, decode, encode};
 use hypercore::crypto::{KeyPair, discovery_key, manifest_hash};
 use hypercore::merkle::{self, Batch, ProofRequest, TreeState};
+use hypercore::messages::{
+    Data, Manifest, MultiSignatureV1, MultisigInput, Node, RequestBlock, RequestSeek,
+    RequestUpgrade,
+};
 use serde_json::Value;
 
 fn unhex(s: &str) -> Vec<u8> {
