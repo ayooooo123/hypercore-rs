@@ -5,11 +5,11 @@
 use std::collections::HashMap;
 use std::fmt;
 
-use compact_encoding::Bytes;
-use compact_encoding::hypercore::{
+use crate::messages::{
     Data, DataBlock, DataHash, DataSeek, DataUpgrade, Node, Prologue, RequestBlock, RequestSeek,
     RequestUpgrade,
 };
+use compact_encoding::Bytes;
 
 use crate::crypto::{block_node, parent_node, tree_hash, tree_signable, tree_signable_compat};
 use crate::flat_tree::{self, Iter};

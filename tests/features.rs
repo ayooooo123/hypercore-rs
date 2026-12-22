@@ -136,7 +136,7 @@ fn manifest_version_selects_core_key() {
 
 #[tokio::test]
 async fn unsigned_prologue_append_is_bounded() {
-    use compact_encoding::hypercore::Prologue;
+    use hypercore::messages::Prologue;
     use hypercore::{AppendOptions, Node, crypto};
     let block = b"anchor";
     let node = Node {
@@ -285,7 +285,8 @@ async fn replication_reports_download_and_raw_ciphertext() {
 
 #[tokio::test]
 async fn replication_pairs_synchronously_before_mux_ready() {
-    use compact_encoding::{encode, hypercore::Handshake};
+    use compact_encoding::encode;
+    use hypercore::messages::Handshake;
     use protomux::{ChannelOptions, Event, Mux, StreamInfo, memory};
     use std::time::Duration;
 

@@ -23,7 +23,7 @@ use std::sync::{Arc, Mutex, Weak};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
-use compact_encoding::hypercore::{
+use crate::messages::{
     Bitfield as WireBitfield, Cancel, Data, Handshake, NoData, Range, Request, RequestBlock,
     RequestSeek, RequestUpgrade, Sync, Want,
 };
@@ -5000,7 +5000,7 @@ mod tests {
         let reply = Data {
             request: rid,
             fork: 0,
-            block: Some(compact_encoding::hypercore::DataBlock {
+            block: Some(crate::messages::DataBlock {
                 index: 0,
                 value: Bytes::from_static(b"hello"),
                 nodes: vec![],
@@ -5057,7 +5057,7 @@ mod tests {
         let reply1 = Data {
             request: rid1,
             fork: 0,
-            block: Some(compact_encoding::hypercore::DataBlock {
+            block: Some(crate::messages::DataBlock {
                 index: 0,
                 value: Bytes::from_static(b"hello"),
                 nodes: vec![],
@@ -5188,7 +5188,7 @@ mod tests {
         let late = Data {
             request: rid1,
             fork: 0,
-            block: Some(compact_encoding::hypercore::DataBlock {
+            block: Some(crate::messages::DataBlock {
                 index: 0,
                 value: Bytes::from_static(b"hello"),
                 nodes: vec![],
@@ -5373,7 +5373,7 @@ mod tests {
         let bad_reorg = Data {
             request: 0,
             fork: core.fork() + 1,
-            upgrade: Some(compact_encoding::hypercore::DataUpgrade {
+            upgrade: Some(crate::messages::DataUpgrade {
                 start: 0,
                 length: 1,
                 nodes: vec![],
@@ -5752,7 +5752,7 @@ mod tests {
         let bad_reply = Data {
             request: retry_req.id,
             fork: 0,
-            block: Some(compact_encoding::hypercore::DataBlock {
+            block: Some(crate::messages::DataBlock {
                 index: 1,
                 value: Bytes::from_static(b"b1"),
                 nodes: vec![],
