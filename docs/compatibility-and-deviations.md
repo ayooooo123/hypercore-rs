@@ -1,0 +1,31 @@
+# Compatibility & Deviations from npm
+
+## Compatibility Test Suites
+
+- `tests/tree_fixtures.rs`: a core written by npm `hypercore` 11.40.3 (`fixtures/gen`). Tree hashes, roots, nodes, byte offsets, and signatures match at every length; 100+ JS proofs are reproduced byte for byte and verify with the same outcome as in JS (including the requests JS rejects). Fork resolution finds the JS fork point.
+- `src/encryption.rs`: checks 120 vectors from `hypercore/lib/default-encryption` (`fixtures/encryption`).
+- `tests/replicate_dht.rs` (needs `npm install` in `tests/js`): npm `hypercore` on Hyperswarm against `hypercore-rs` on a `peeroxide` swarm, on a local `hyperdht/testnet`: topic discovery, holepunch handshake, UDX, secret-stream, as the apps run it. JS writes and Rust reads, Rust writes and JS reads, with SHA-256 of every byte compared. The size is `HC_INTEROP_MB` (default 32); the 1 GiB run is `HC_INTEROP_MB=1024 cargo test --release --test replicate_dht -- --include-ignored --test-threads 1`. It needs the `peeroxide` fork next to this repo (`../peeroxide`, patched in `Cargo.toml`). The same suite includes Rust-to-Rust and JS-to-JS baselines. `PERF` lines exclude discovery/setup and byte verification from transfer throughput; CPU-seconds per GiB use the reader process for mixed/JS runs and both endpoints for Rust-to-Rust. CPU reporting requires Unix `ps`; these opt-in runs use private temporary stores.
+- `tests/storage_switch.rs` (needs `npm install` in `tests/js`): npm `corestore` 7.16.1 writes a store with ten cores, then JS and Rust take turns opening that same directory, appending, writing user data, and comparing every core's length, tree, and blocks.
+- `tests/storage_crash.rs`: kills a writer mid-append and checks the directory still opens on both sides. Neither stack has a private format: the directory is the interchange format.
+- `src/core.rs` (`rebuildable_cache_loses_only_complete_unflushed_batches`): the WAL-free cache regression exits a subprocess without destructors after a flushed checkpoint and an unflushed batch. Reopening loses only the tail; every block still advertised locally verifies against its signed Merkle tree.
+- `tests/replicate_js.rs`: replication over secret-stream on TCP, plus an encrypted JS core and a JS truncation (reorg). A fast regression check that does not involve the DHT.
+
+Where JS has a bug the port does not copy it: JS returns `NaN` for byte offsets past the first root, and so refuses (or silently drops) some valid seeks; Rust answers them.
+
+## Deviations from npm
+
+- **Bounded wire geometry:** A request or proof whose block index, `start + length`, or any carried tree-node index lies past a tree of 2^52 blocks fails with `INVALID_OPERATION` (request) or `INVALID_PROOF` (proof), and a request for more than 64 nodes fails with `Nodes is out of bounds`. JS computes these in floats and fails later on the same inputs; no valid tree reaches the bound.
+- **Pure-upgrade conflict evidence:** Conflict evidence is a pure upgrade only. A `request == 0` proof that also carries a block, hash, or seek never freezes the core (npm freezes on a replay of an honest proof of that shape). The remote roots are the verified leading roots of the upgrade, not every upgrade node.
+- **Frozen core behavior:** A frozen core refuses `append` with `CoreError::Conflict`; npm closes all its sessions instead. As in npm, the freeze is in memory only and a reopen clears it.
+- **Recovery hint:** A non-zero `hints.recovering` (npm's recovery hint) is kept as stored, and `append` fails with `CoreError::Recovering` instead of waiting for recovery peers.
+- **Unsigned prologue appends:** An unsigned `append_with(.., AppendOptions { writable: true, .. })` needs a quorum-0 manifest whose prologue length is the new length; past the prologue it fails with `NotWritable`. npm accepts it and writes a head no peer can verify.
+- **Short encrypted blocks & byte clamping:** On an encrypted core, a block shorter than the 8-byte padding reads as empty (as npm), and byte lengths, offsets, and seeks clamp at zero where JS would go negative.
+- **Range and bitfield clamping:** A wire `range` or `bitfield` is cut to the peer's synced length (the larger of its `sync` length and ours); a peer that sent no `sync` sets nothing. `remote_contiguous` never passes the peer's `sync` length. A `range` that reaches past that length is kept (the last 8 per peer) and applied at the peer's next `sync`: npm sends the `range` of an append before its `sync` when it re-checks the upgrade first, and a reader that already wants the segment gets no other notice. The cut part of a `bitfield` is not kept.
+- **Per-peer bitfield memory bound:** Each peer's `remote_bitfield` and `missing_blocks` hold at most 1024 pages each (4 MiB, 33.5 million blocks, 16 TiB of 512 KiB blobs). A peer whose announcements need more loses its channel; the refused bits read as missing. Ranges from block 0 cost no page.
+- **Per-peer parked request cap:** A peer may have at most 512 requests parked or in progress. More are answered `noData{INVALID_REQUEST}` and count as invalid requests (64 destroy the connection).
+- **`want` backpressure:** `want` messages are answered only while the mux is drained; up to 512 wait for the drain, more are dropped.
+- **Fork tracking cap:** One fork-proof request is in flight per peer, inside its inflight window, and at most 16 forks are tracked.
+- **Blocking proof building & priority ordering:** Proofs are built on a blocking thread, one per peer at a time. Answers to one peer keep request order, except that high-priority requests that arrive while an answer is being built go first, newest first (npm applies that order only when the transport is backed up). No wire change.
+- **Malformed extension messages:** A malformed extension message is skipped; npm's protomux destroys the connection.
+- **Local storage read failure:** A local storage read failure while building a request pauses that peer (npm destroys the stream).
+- **Bounded event channel:** `CoreEvent` is delivered through a bounded broadcast channel of 256 events. A subscriber that falls behind gets `RecvError::Lagged` and loses events; do not count `Download` events to measure progress (npm emits each event synchronously and loses none).
