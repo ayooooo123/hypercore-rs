@@ -105,6 +105,83 @@ async fn append_get_reopen() {
     );
 }
 
+fn pair_is_stored(store: &Store, core: &Core) -> bool {
+    let auth = store.get_auth(core.discovery_key()).unwrap().unwrap();
+    auth.key_pair.is_some()
+}
+
+#[tokio::test]
+async fn a_pair_passed_to_a_stored_core_is_not_saved() {
+    let dir = tempfile::tempdir().unwrap();
+    let kp = KeyPair::from_seed(&[31; 32]);
+    let manifest = hypercore::verifier::default_signer_manifest(kp.public_key);
+    let key = {
+        let store = Store::open(dir.path()).unwrap();
+        let core = Core::open(
+            &store,
+            CoreOptions {
+                manifest: Some(manifest),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(!core.writable());
+        core.close();
+
+        let core = writer(&store, 31);
+        assert!(core.writable());
+        core.append(&[b"a".as_slice(), b"b", b"c"]).await.unwrap();
+        core.set_user_data("k", Some(b"v")).await.unwrap();
+        core.set_group([5; 32]).await.unwrap();
+        core.truncate(2, None).await.unwrap();
+        assert!(!pair_is_stored(&store, &core));
+        core.close();
+        *core.key()
+    };
+    let store = Store::open(dir.path()).unwrap();
+    let core = reader(&store, &key);
+    assert!(!core.writable());
+    assert!(matches!(
+        core.append(&[b"d"]).await,
+        Err(CoreError::NotWritable)
+    ));
+    assert_eq!(core.length(), 2);
+    assert_eq!(&core.get(1, now()).await.unwrap().unwrap()[..], b"b");
+}
+
+#[tokio::test]
+async fn learning_a_manifest_does_not_save_the_passed_pair() {
+    let (da, db) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (sa, sb) = (
+        Store::open(da.path()).unwrap(),
+        Store::open(db.path()).unwrap(),
+    );
+    let a = writer(&sa, 32);
+    a.append(&[b"x".as_slice()]).await.unwrap();
+    // Stored by key alone: no manifest and no pair yet.
+    reader(&sb, a.key()).close();
+    let b = writer(&sb, 32);
+    assert_eq!(b.manifest(), None);
+    let session = b.session(true);
+    let (ma, mb) = link();
+    a.replicate(&ma);
+    b.replicate(&mb);
+    timeout(T, b.get(0, GetOptions::default()))
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(b.writable(), "the manifest arrived and the pair signs");
+    let auth = sb.get_auth(b.discovery_key()).unwrap().unwrap();
+    assert!(auth.manifest.is_some(), "the auth row was written again");
+    assert!(auth.key_pair.is_none());
+    drop(session);
+    b.close();
+    let again = reader(&sb, a.key());
+    assert!(!again.writable());
+    assert_eq!(&again.get(0, now()).await.unwrap().unwrap()[..], b"x");
+}
+
 #[tokio::test]
 async fn encrypted_blocks_are_stored_ciphertext() {
     let dir = tempfile::tempdir().unwrap();

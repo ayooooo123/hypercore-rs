@@ -192,6 +192,8 @@ impl NodeStore for CoreStorage {
 #[derive(Clone)]
 pub struct CoreOptions {
     pub key: Option<[u8; 32]>,
+    /// Signs for this core. A new core stores it; for a stored core it is only used while
+    /// this `Core` is open and never saved. `open_by_discovery_key` ignores it.
     pub key_pair: Option<KeyPair>,
     pub manifest: Option<Manifest>,
     pub encryption_key: Option<[u8; 32]>,
@@ -423,6 +425,9 @@ pub(crate) struct State {
     pub verifier: Option<Verifier>,
     pub encryption: Option<BlockEncryption>,
     encryption_key: Option<([u8; 32], EncryptionOptions)>,
+    /// The pair passed to `Core::open` (npm `session.keyPair`). It stays out of `header`,
+    /// because every auth write saves the header's pair.
+    key_pair: Option<KeyPair>,
 }
 
 impl State {
@@ -445,6 +450,11 @@ impl State {
 
     pub fn compat(&self) -> bool {
         self.verifier.as_ref().is_some_and(|v| v.compat)
+    }
+
+    /// The pair that signs: the passed one, else the stored one, as in npm.
+    fn key_pair(&self) -> Option<KeyPair> {
+        self.key_pair.clone().or_else(|| self.header.key_pair())
     }
 
     /// JS `updateContigBatch`: the contiguous hint after `[start, start+len)` changed.
@@ -594,19 +604,11 @@ impl Core {
         let discovery_key = crypto::discovery_key(&key);
         let (storage, header) = match store.resume_core(&discovery_key)? {
             Some(storage) => {
-                let mut header = Header::load(&storage)?.ok_or(CoreError::NotFound)?;
+                let header = Header::load(&storage)?.ok_or(CoreError::NotFound)?;
                 if header.key != key {
                     return Err(CoreError::BadArgument(
                         "stored core has a different key".into(),
                     ));
-                }
-                if header.secret_key.is_none()
-                    && let Some(pair) = &opts.key_pair
-                {
-                    header.secret_key = Some(pair.secret_key);
-                    let mut tx = storage.write();
-                    header.write_auth(&mut tx);
-                    storage.flush(tx)?;
                 }
                 (storage, header)
             }
@@ -634,7 +636,8 @@ impl Core {
                 (storage, header)
             }
         };
-        Self::from_header(store.clone(), storage, header, &opts)
+        let key_pair = opts.key_pair.clone();
+        Self::from_header(store.clone(), storage, header, key_pair, &opts)
     }
 
     /// Opens a stored core knowing only its discovery key (a remote asked for it).
@@ -647,13 +650,14 @@ impl Core {
             .resume_core(discovery_key)?
             .ok_or(CoreError::NotFound)?;
         let header = Header::load(&storage)?.ok_or(CoreError::NotFound)?;
-        Self::from_header(store.clone(), storage, header, &opts)
+        Self::from_header(store.clone(), storage, header, None, &opts)
     }
 
     fn from_header(
         store: Store,
         storage: CoreStorage,
         header: Header,
+        key_pair: Option<KeyPair>,
         opts: &CoreOptions,
     ) -> Result<Core> {
         let roots = merkle::roots_at(&storage, header.length)?;
@@ -673,6 +677,7 @@ impl Core {
             verifier: None,
             encryption: None,
             encryption_key: opts.encryption_key.map(|k| (k, opts.encryption)),
+            key_pair,
             header,
         };
         match state.header.manifest.clone() {
@@ -841,7 +846,9 @@ impl Core {
 
     pub fn writable(&self) -> bool {
         let st = self.state();
-        !self.inner.store.read_only() && st.header.secret_key.is_some() && st.verifier.is_some()
+        !self.inner.store.read_only()
+            && (st.key_pair.is_some() || st.header.secret_key.is_some())
+            && st.verifier.is_some()
     }
 
     pub fn manifest(&self) -> Option<Manifest> {
@@ -1147,7 +1154,7 @@ impl Core {
         self.ensure_open()?;
         let (batch, sb, start, end, contig, stamp) = {
             let st = self.state();
-            let kp = st.header.key_pair();
+            let kp = st.key_pair();
             let verifier = st.verifier.as_ref().ok_or(CoreError::NotWritable)?;
             if st.header.frozen {
                 return Err(CoreError::Conflict);
@@ -1243,7 +1250,7 @@ impl Core {
         let w = self.inner.write.clone().lock_owned().await;
         let (batch, sb, old, stamp) = {
             let st = self.state();
-            let kp = st.header.key_pair().ok_or(CoreError::NotWritable)?;
+            let kp = st.key_pair().ok_or(CoreError::NotWritable)?;
             let verifier = st.verifier.as_ref().ok_or(CoreError::NotWritable)?;
             if let Some(p) = &st.tree.prologue
                 && length < p.length
