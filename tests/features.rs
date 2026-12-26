@@ -1,5 +1,7 @@
 use hypercore::{
-    Core, CoreError, CoreEvent, CoreOptions, GetOptions, crypto::KeyPair, storage::Store,
+    Core, CoreError, CoreEvent, CoreOptions, GetOptions,
+    crypto::KeyPair,
+    storage::{Alias, InfoOptions, Store},
 };
 
 #[tokio::test]
@@ -461,4 +463,39 @@ async fn a_grouped_core_moves_its_group_row_to_each_new_head() {
     let rows = store.group_updates(pointer, 0).unwrap();
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].key, *solo.key());
+}
+
+#[tokio::test]
+async fn a_created_core_carries_its_alias_on_the_row() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path()).unwrap();
+    let alias = Alias {
+        namespace: [3; 32],
+        name: "view".into(),
+    };
+    let core = Core::open(
+        &store,
+        CoreOptions {
+            key_pair: Some(KeyPair::from_seed(&[23; 32])),
+            alias: Some(alias.clone()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let infos = store
+        .get_infos(&[*core.discovery_key()], InfoOptions::default())
+        .unwrap();
+    assert_eq!(infos[0].as_ref().unwrap().core.alias.as_ref(), Some(&alias));
+    let plain = Core::open(
+        &store,
+        CoreOptions {
+            key_pair: Some(KeyPair::from_seed(&[24; 32])),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let infos = store
+        .get_infos(&[*plain.discovery_key()], InfoOptions::default())
+        .unwrap();
+    assert!(infos[0].as_ref().unwrap().core.alias.is_none());
 }
