@@ -200,6 +200,28 @@ async fn an_inconsistent_key_pair_is_rejected_without_writing() {
         "a pair whose secret suffix disagrees with its seed is rejected"
     );
 
+    // The public field and the secret suffix agree with each other, but the seed does not derive
+    // the public key. Only a check against the seed's derivation catches this pair.
+    let mut secret = other.secret_key;
+    secret[..32].copy_from_slice(&signer.secret_key[..32]);
+    let wrong_seed = KeyPair {
+        public_key: other.public_key,
+        secret_key: secret,
+    };
+    assert!(
+        matches!(
+            Core::open(
+                &store,
+                CoreOptions {
+                    key_pair: Some(wrong_seed),
+                    ..Default::default()
+                },
+            ),
+            Err(CoreError::BadArgument(_))
+        ),
+        "a pair whose seed does not derive its public key is rejected"
+    );
+
     // Neither rejected open wrote a core: the store is unchanged.
     assert!(
         store.resume_core(&discovery_key).unwrap().is_none(),
@@ -297,11 +319,15 @@ async fn a_passed_pair_overrides_the_stored_signer_only_while_open() {
 }
 
 fn secret_is_shown(shown: &str, secret: &[u8; 64]) -> bool {
-    if shown.contains(&format!("{secret:?}")) {
-        return true;
-    }
-    let hex: String = secret.iter().map(|b| format!("{b:02x}")).collect();
-    shown.to_lowercase().contains(&hex)
+    // Both the whole secret and the signing seed alone, in Debug and in hex: printing only the
+    // seed is a disclosure too.
+    let lower = shown.to_lowercase();
+    let parts: [&[u8]; 2] = [secret, &secret[..32]];
+    parts.iter().any(|part| {
+        let debug = format!("{part:?}");
+        let hex: String = part.iter().map(|b| format!("{b:02x}")).collect();
+        shown.contains(&debug) || lower.contains(&hex)
+    })
 }
 
 #[test]
@@ -338,6 +364,11 @@ async fn a_rejected_pair_is_never_printed_by_any_error_path() {
     assert!(
         !secret_is_shown(&shown, &bad.secret_key),
         "the error printed the secret key"
+    );
+    let displayed = format!("{err}");
+    assert!(
+        !secret_is_shown(&displayed, &bad.secret_key),
+        "the error's Display printed the secret key"
     );
 }
 
