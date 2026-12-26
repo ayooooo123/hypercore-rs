@@ -200,6 +200,10 @@ pub struct CoreOptions {
     pub encryption: EncryptionOptions,
     pub manifest_version: u64,
     pub inflight_range: Option<(u32, u32)>,
+    /// Names this core when it is first created: the storage layer writes it onto the core
+    /// row and the alias table in one batch, as npm corestore does. Ignored when the core
+    /// already exists.
+    pub alias: Option<storage::Alias>,
     /// Join this topic's group (`core.setGroup` on open).
     pub group: Option<[u8; 32]>,
     /// Fail with `NotFound` instead of creating the core.
@@ -216,6 +220,7 @@ impl Default for CoreOptions {
             encryption: EncryptionOptions::default(),
             manifest_version: 1,
             inflight_range: None,
+            alias: None,
             group: None,
             no_create: false,
         }
@@ -636,6 +641,7 @@ impl Core {
                     manifest,
                     key_pair: header.auth().key_pair,
                     encryption_key: header.encryption_key.clone(),
+                    alias: opts.alias.clone(),
                     ..Default::default()
                 })?;
                 (storage, header)
