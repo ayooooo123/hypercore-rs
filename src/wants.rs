@@ -8,7 +8,7 @@ use std::collections::{HashMap, HashSet};
 use std::hash::Hash;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use compact_encoding::hypercore::Want;
+use crate::messages::Want;
 
 pub const WANT_BATCH: u64 = 65536 * 4 * 8;
 pub const SMALL_WANT_BATCH: u64 = 128 * 4 * 8;

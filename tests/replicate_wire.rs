@@ -5,11 +5,11 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use compact_encoding::hypercore::{
-    Cancel, Data, Handshake, NoData, Range, Request, RequestBlock, Sync, Want,
-};
 use compact_encoding::{Bytes, Codec, decode, encode};
 use hypercore::crypto::{KeyPair, replicate_capability};
+use hypercore::messages::{
+    Cancel, Data, Handshake, NoData, Range, Request, RequestBlock, Sync, Want,
+};
 use hypercore::replicator::PROTOCOL;
 use hypercore::storage::Store;
 use hypercore::{Core, CoreOptions, GetOptions, RequestBag};

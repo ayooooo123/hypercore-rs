@@ -16,14 +16,14 @@
 //! `CoreEvent::Download` reaches subscribers through the core's bounded event channel: a
 //! subscriber more than 256 events behind loses events (JS emits each one synchronously).
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, Weak};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
-use compact_encoding::hypercore::{
+use crate::messages::{
     Bitfield as WireBitfield, Cancel, Data, Handshake, NoData, Range, Request, RequestBlock,
     RequestSeek, RequestUpgrade, Sync, Want,
 };
@@ -143,6 +143,7 @@ enum Cmd {
         peer: PeerId,
         seq: u64,
         request: Request,
+        tree_length: u64,
         proof: Box<Result<Data, CoreError>>,
     },
     /// The not-downloading linger of this generation ran out.
@@ -201,7 +202,111 @@ pub struct Replicator {
     dk: [u8; 32],
     finding: Arc<std::sync::atomic::AtomicUsize>,
     shared: Arc<Shared>,
+    board: PeerBoard,
 }
+
+/// One replicating peer of a core as a reader outside the actor sees it (JS `core.peers[i]`:
+/// `remotePublicKey`, `inflight`, `dataProcessing`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PeerStats {
+    /// The transport's remote public key, when the transport identifies the remote.
+    pub remote_public_key: Option<[u8; 32]>,
+    /// Requests sent to this peer for this core and not answered yet (JS `peer.inflight`).
+    pub inflight: usize,
+    /// Data messages this peer sent that are not verified and stored yet, seek proofs
+    /// included (JS `peer.dataProcessing`). Hypercore counts a request done when its data
+    /// arrives, so a slow disk shows here, not in `inflight`.
+    pub data_processing: usize,
+}
+
+/// The live counters behind one [`PeerStats`]. The actor and the channel reader update them;
+/// readers never wait on the actor, which may be busy verifying the very data they count.
+///
+/// `packed` stores `inflight` in the high 32 bits and `data_processing` in the low 32 bits,
+/// so [`PeerCounters::snapshot`] reads a consistent pair in one atomic load and
+/// [`PeerCounters::on_reply`] hands off an answered `Data` reply in one atomic operation.
+/// `unanswered` tracks the exact set of unanswered request IDs so late replies for already
+/// cancelled requests never decrement `inflight` twice.
+#[derive(Default)]
+struct PeerCounters {
+    remote_public_key: Option<[u8; 32]>,
+    unanswered: Mutex<HashSet<ReqId>>,
+    packed: std::sync::atomic::AtomicU64,
+    closed: std::sync::atomic::AtomicBool,
+}
+
+impl PeerCounters {
+    const INFLIGHT_SHIFT: u32 = 32;
+    const INFLIGHT_UNIT: u64 = 1u64 << Self::INFLIGHT_SHIFT;
+    const PROCESSING_MASK: u64 = u32::MAX as u64;
+
+    fn mark_sent(&self, rid: ReqId) {
+        let mut set = self.unanswered.lock().unwrap_or_else(|e| e.into_inner());
+        if set.insert(rid) {
+            self.packed
+                .fetch_add(Self::INFLIGHT_UNIT, std::sync::atomic::Ordering::AcqRel);
+        }
+    }
+
+    fn mark_resolved(&self, rid: ReqId) {
+        let mut set = self.unanswered.lock().unwrap_or_else(|e| e.into_inner());
+        if set.remove(&rid) {
+            self.packed
+                .fetch_sub(Self::INFLIGHT_UNIT, std::sync::atomic::Ordering::AcqRel);
+        }
+    }
+
+    fn on_reply(&self, rid: Option<ReqId>, is_data: bool) {
+        let mut set = self.unanswered.lock().unwrap_or_else(|e| e.into_inner());
+        let removed = rid.is_some_and(|id| set.remove(&id));
+        match (removed, is_data) {
+            (true, true) => {
+                // Atomically move 1 from inflight (high 32) to data_processing (low 32):
+                // -2^32 + 1 == 1u64.wrapping_sub(INFLIGHT_UNIT).
+                self.packed.fetch_add(
+                    1u64.wrapping_sub(Self::INFLIGHT_UNIT),
+                    std::sync::atomic::Ordering::AcqRel,
+                );
+            }
+            (true, false) => {
+                self.packed
+                    .fetch_sub(Self::INFLIGHT_UNIT, std::sync::atomic::Ordering::AcqRel);
+            }
+            (false, true) => {
+                self.packed
+                    .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            }
+            (false, false) => {}
+        }
+    }
+
+    fn data_done(&self, n: usize) {
+        use std::sync::atomic::Ordering::{AcqRel, Acquire};
+        let n = n as u64;
+        let mut cur = self.packed.load(Acquire);
+        loop {
+            let processing = cur & Self::PROCESSING_MASK;
+            let next = (cur & !Self::PROCESSING_MASK) | processing.saturating_sub(n);
+            match self
+                .packed
+                .compare_exchange_weak(cur, next, AcqRel, Acquire)
+            {
+                Ok(_) => break,
+                Err(observed) => cur = observed,
+            }
+        }
+    }
+
+    fn snapshot(&self) -> (usize, usize) {
+        let raw = self.packed.load(std::sync::atomic::Ordering::Acquire);
+        (
+            (raw >> Self::INFLIGHT_SHIFT) as usize,
+            (raw & Self::PROCESSING_MASK) as usize,
+        )
+    }
+}
+
+type PeerBoard = Arc<Mutex<HashMap<PeerId, Arc<PeerCounters>>>>;
 
 struct Shared {
     core: Weak<Inner>,
@@ -281,11 +386,13 @@ impl Replicator {
             tx.clone(),
             Arc::clone(&finding),
         );
+        let board = actor.board.clone();
         tokio::spawn(actor.run(rx, core.inner.store.closed()));
         Self {
             tx,
             dk: *core.discovery_key(),
             finding,
+            board,
             shared: Arc::new(Shared {
                 core: Arc::downgrade(&core.inner),
                 attaching: Mutex::new(()),
@@ -416,6 +523,23 @@ impl Replicator {
         let (reply, rx) = oneshot::channel();
         self.send(Cmd::Pending(reply));
         rx.await.unwrap_or(0)
+    }
+
+    /// The peers replicating this core now, with their requests in flight and data in
+    /// processing. Reads shared counters, so it answers while the actor is busy.
+    pub(crate) fn peer_stats(&self) -> Vec<PeerStats> {
+        let board = self.board.lock().unwrap_or_else(|e| e.into_inner());
+        board
+            .values()
+            .map(|peer| {
+                let (inflight, data_processing) = peer.snapshot();
+                PeerStats {
+                    remote_public_key: peer.remote_public_key,
+                    inflight,
+                    data_processing,
+                }
+            })
+            .collect()
     }
 
     pub(crate) async fn inflight_requests(&self) -> usize {
@@ -603,6 +727,8 @@ struct RoundtripQueue {
 struct Peer {
     tx: ChannelSender,
     mux: Mux,
+    /// Mirrors `inflight` and counts data in processing for readers outside the actor.
+    stats: Arc<PeerCounters>,
     /// The transport's remote public key, reported with every block it serves.
     remote_public_key: Option<[u8; 32]>,
     remote_supports_seeks: bool,
@@ -748,6 +874,8 @@ struct Actor {
     last_reopen: Option<std::time::Instant>,
     applying_reorg: bool,
     destroyed: bool,
+    /// Every live peer's counters, for [`Replicator::peer_stats`].
+    board: PeerBoard,
 }
 
 /// Minimum interval between re-probing attached peers whose channel closed while
@@ -813,6 +941,7 @@ impl Actor {
             active: false,
             had_peers: false,
             linger: 0,
+            board: PeerBoard::default(),
             not_downloading_slack: Duration::from_millis(
                 rand::thread_rng().gen_range(20_000..40_000),
             ),
@@ -880,7 +1009,12 @@ impl Actor {
                             Err(_) => break,
                         }
                     }
+                    let done = batch.len();
+                    let stats = self.peer(peer).map(|p| p.stats.clone());
                     self.on_data_batch(&core, batch).await;
+                    if let Some(stats) = stats {
+                        stats.data_done(done);
+                    }
                     continue;
                 }
                 other => other,
@@ -890,6 +1024,7 @@ impl Actor {
                 break;
             }
         }
+        self.board.lock().unwrap_or_else(|e| e.into_inner()).clear();
         for p in self.peers.iter().flatten() {
             if p.answering {
                 p.mux.uncork();
@@ -923,7 +1058,16 @@ impl Actor {
                 drop(req);
             }
             Cmd::Opened { peer, handshake } => self.on_open(core, peer, handshake),
-            Cmd::Wire { peer, msg } => self.on_wire(core, peer, msg).await,
+            Cmd::Wire { peer, msg } => {
+                let is_data = matches!(msg, Wire::Data(_));
+                let stats = is_data
+                    .then(|| self.peer(peer).map(|p| p.stats.clone()))
+                    .flatten();
+                self.on_wire(core, peer, msg).await;
+                if let Some(stats) = stats {
+                    stats.data_done(1);
+                }
+            }
             Cmd::Closed { peer, remote } => self.on_close(core, peer, remote),
             Cmd::Drained { peer } => {
                 if let Some(p) = self.peer_mut(peer) {
@@ -936,13 +1080,14 @@ impl Actor {
                 peer,
                 seq,
                 request,
+                tree_length,
                 proof,
             } => {
                 if let Some(p) = self.peer_mut(peer)
                     && p.proving == Some(seq)
                 {
                     p.proving = None;
-                    self.answer_request(core, peer, seq, &request, (*proof).map(Some));
+                    self.answer_request(core, peer, seq, &request, tree_length, (*proof).map(Some));
                     self.handle_requests(core, peer);
                 }
             }
@@ -983,6 +1128,7 @@ impl Actor {
                     inflight: vec![],
                     waiters: vec![(waiter, reply)],
                 });
+                self.update_seeks(core);
                 self.update_all(core);
             }
             Cmd::Cancel(waiter) => self.cancel(core, waiter),
@@ -1006,7 +1152,12 @@ impl Actor {
                 self.on_upgrade(core);
                 muxes.iter().for_each(Mux::uncork);
             }
-            Cmd::Cleared { start, length } => self.on_have(core, start, length, true),
+            Cmd::Cleared { start, length } => {
+                self.on_have(core, start, length, true);
+                if !self.seeks.is_empty() {
+                    self.update_seeks(core);
+                }
+            }
             Cmd::Destroy => self.destroyed = true,
         }
     }
@@ -1099,9 +1250,14 @@ impl Actor {
                 self.peers.push(None);
                 self.peers.len() - 1
             });
+        let stats = Arc::new(PeerCounters {
+            remote_public_key: info.remote_public_key,
+            ..PeerCounters::default()
+        });
         self.peers[id] = Some(Peer {
             tx: channel.sender(),
             mux: mux.clone(),
+            stats: stats.clone(),
             remote_public_key: info.remote_public_key,
             remote_supports_seeks: false,
             inflight: 0,
@@ -1145,7 +1301,13 @@ impl Actor {
             invalid_requests: 0,
         });
         self.if_available += 1;
-        tokio::spawn(forward(channel, id, self.tx.clone()));
+        tokio::spawn(forward(
+            channel,
+            id,
+            self.tx.clone(),
+            stats,
+            self.board.clone(),
+        ));
         true
     }
 
@@ -1185,6 +1347,12 @@ impl Actor {
             self.broadcast_range(core, id, 0, contig, false);
         }
         let _ = length;
+        if let Some(stats) = self.peer(id).map(|p| p.stats.clone()) {
+            let mut board = self.board.lock().unwrap_or_else(|e| e.into_inner());
+            if !stats.closed.load(std::sync::atomic::Ordering::Acquire) {
+                board.insert(id, stats);
+            }
+        }
         self.if_available -= 1;
         self.had_peers = true;
         self.order.push(id);
@@ -1194,6 +1362,10 @@ impl Actor {
     }
 
     fn on_close(&mut self, core: &Core, id: PeerId, remote: bool) {
+        self.board
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&id);
         let Some(p) = self.peer_mut(id) else { return };
         let reopen = remote && p.remote_opened && !p.remote_downloading && p.remote_uploading;
         let mux = p.mux.clone();
@@ -1826,6 +1998,7 @@ impl Actor {
         let upgrade = req.upgrade.is_some();
         if let Some(p) = self.peer_mut(peer) {
             p.inflight = p.inflight.saturating_sub(1);
+            p.stats.mark_resolved(rid);
         }
         self.request_done(core, rid, false);
         if let Some(i) = block {
@@ -1856,6 +2029,7 @@ impl Actor {
         let peer = req.peer;
         if let Some(p) = self.peer_mut(peer) {
             p.inflight = p.inflight.saturating_sub(1);
+            p.stats.mark_resolved(rid);
         }
         let req = self.request_done(core, rid, true)?;
         if let Some(q) = self.peer_mut(peer).and_then(|p| p.roundtrip_queue.as_mut()) {
@@ -2270,15 +2444,16 @@ impl Actor {
     /// Answers `m` at once, or starts building its proof on a blocking thread (true); the
     /// proof comes back as `Cmd::Proof`.
     fn handle_request(&mut self, core: &Core, id: PeerId, seq: u64, m: Request) -> bool {
-        let (fork, has_block) = {
+        let (fork, tree_length, has_block) = {
             let st = core.state();
             (
                 st.tree.fork,
+                st.tree.length,
                 m.block.is_some_and(|b| st.bitfield.get(b.index)),
             )
         };
         if m.fork != fork || (m.block.is_some() && !has_block) {
-            self.answer_request(core, id, seq, &m, Ok(None));
+            self.answer_request(core, id, seq, &m, tree_length, Ok(None));
             return false;
         }
         let Some(p) = self.peer_mut(id) else {
@@ -2293,11 +2468,12 @@ impl Actor {
                 seek: m.seek,
                 upgrade: m.upgrade,
             };
-            let proof = core.proof_for(&req, m.manifest);
+            let (tree_length, proof) = core.proof_for_with_length(&req, m.manifest);
             let _ = tx.send(Cmd::Proof {
                 peer: id,
                 seq,
                 request: m,
+                tree_length,
                 proof: Box::new(proof),
             });
         });
@@ -2310,6 +2486,7 @@ impl Actor {
         id: PeerId,
         seq: u64,
         m: &Request,
+        tree_length: u64,
         proof: Result<Option<Data>, CoreError>,
     ) {
         let fork = core.fork();
@@ -2319,6 +2496,14 @@ impl Actor {
         }
         p.remote_requests.remove(&m.id);
         let request = m.id;
+        let proof = match proof {
+            Err(err)
+                if err.is_locally_unavailable_for_proof(tree_length, m.hash.map(|h| h.index)) =>
+            {
+                Ok(None)
+            }
+            other => other,
+        };
         match proof {
             Err(err) => {
                 p.invalid_requests += 1;
@@ -2475,11 +2660,19 @@ impl Actor {
             req = self.on_request_roundtrip(core, rid);
         }
         if reorg {
-            if self.on_reorg_data(core, id, rid, &data).await.is_err() {
+            if let Err(e) = self.on_reorg_data(core, id, rid, &data).await {
                 self.unmark_block_request(core, req.as_ref(), &data);
+                if !e.is_local_storage_error() {
+                    let from = self.peer(id).and_then(|p| p.remote_public_key);
+                    core.emit(CoreEvent::VerificationError {
+                        from,
+                        message: e.to_string(),
+                    });
+                }
                 if let Some(p) = self.peer_mut(id) {
                     p.paused = true;
                 }
+                self.on_no_data_inner(core, id, rid, req.as_ref(), 0);
             } else {
                 // The peer's fork proof slot is free: ask for a newer fork it announced.
                 self.update_fork(core, id);
@@ -2512,6 +2705,23 @@ impl Actor {
             Ok(None) => self.on_no_data_inner(core, id, rid, req.as_ref(), 0),
             Err(e) => {
                 self.unmark_block_request(core, req.as_ref(), &data);
+                // A concurrent local `clear()` can delete a tree node we already held when
+                // computing `req.block.nodes` / `req.hash.nodes` (or a seek window). If the
+                // peer supplied the exact proof depth we asked for and verification stopped at
+                // that now-missing local anchor node, recompute any active seek windows and
+                // retry cleanly with updated proof requirements instead of reporting a peer
+                // verification error.
+                if let CoreError::Merkle(merkle::MerkleError::MissingNode(missing)) = &e
+                    && req
+                        .as_ref()
+                        .is_some_and(|r| is_cleared_local_anchor(r, &data, *missing))
+                {
+                    if !self.seeks.is_empty() {
+                        self.update_seeks(core);
+                    }
+                    self.on_no_data_inner(core, id, rid, req.as_ref(), 0);
+                    return;
+                }
                 let from = self.peer(id).and_then(|p| p.remote_public_key);
                 core.emit(CoreEvent::VerificationError {
                     from,
@@ -2522,7 +2732,16 @@ impl Actor {
                     if let Some(p) = self.peer_mut(id) {
                         p.paused = true;
                     }
+                    self.on_no_data_inner(core, id, rid, req.as_ref(), 0);
                     return;
+                }
+                // shortcut: a persistent local storage error retries via the conflict probe forever, as on main; bound it when a caller needs a hard failure
+                if !e.is_local_storage_error() {
+                    let from = self.peer(id).and_then(|p| p.remote_public_key);
+                    core.emit(CoreEvent::VerificationError {
+                        from,
+                        message: e.to_string(),
+                    });
                 }
                 let invalid_op = matches!(
                     e,
@@ -3006,6 +3225,9 @@ impl Actor {
             r.start = r.user_start;
             r.end = r.user_end;
         }
+        if !self.seeks.is_empty() {
+            self.update_seeks(core);
+        }
         self.update_all(core);
     }
 
@@ -3172,6 +3394,7 @@ impl Actor {
         let wire = self.inflight.get(rid).expect("added").wire(rid);
         if let Some(p) = self.peer_mut(peer) {
             p.inflight += 1;
+            p.stats.mark_sent(rid);
             p.send(MSG_REQUEST, &wire);
         }
         Some(rid)
@@ -3312,7 +3535,7 @@ impl Actor {
             return true;
         }
         let (start, end, sid) = (s.start, s.end, s.id);
-        let len = end - start;
+        let len = end.saturating_sub(start);
         if len == 0 {
             return false;
         }
@@ -3582,9 +3805,12 @@ impl Actor {
         let mut i = 0;
         while i < self.seeks.len() {
             let s = &self.seeks[i];
-            let res = {
+            let (res, window) = {
                 let st = core.state();
-                merkle::seek(&st.tree, core.storage(), s.bytes, s.padding)
+                (
+                    merkle::seek(&st.tree, core.storage(), s.bytes, s.padding),
+                    merkle::seek_window(&st.tree, s.bytes, s.padding),
+                )
             };
             match res {
                 Ok(Some(merkle::Seek::Need { start, end })) => {
@@ -3592,7 +3818,14 @@ impl Actor {
                     self.seeks[i].end = end;
                     i += 1;
                 }
-                Ok(None) if core.length() == 0 => i += 1,
+                // Still at or past the local byte length (JS `ByteSeeker.update()` returns
+                // `null`): keep waiting for a longer peer tree to upgrade us, refreshing
+                // `start`/`end` in case local length changed (e.g. a partial upgrade or truncate).
+                Ok(None) => {
+                    self.seeks[i].start = window.0;
+                    self.seeks[i].end = window.1;
+                    i += 1;
+                }
                 other => {
                     let s = self.seeks.swap_remove(i);
                     self.drop_handle_wants(core, Handle::Seek(s.id));
@@ -3868,23 +4101,96 @@ fn clamp_range(core: &Core, r: &mut RangeReq) {
     }
 }
 
-/// Reads one channel and feeds decoded messages to the actor.
-async fn forward(mut channel: protomux::Channel, peer: PeerId, tx: mpsc::UnboundedSender<Cmd>) {
+/// Ensures every exit from [`forward`] (normal close, EOF, decode error, cancellation, or
+/// panic) removes this peer's counters from `board` and delivers [`Cmd::Closed`] exactly once.
+struct ForwardTeardown {
+    peer: PeerId,
+    tx: mpsc::UnboundedSender<Cmd>,
+    stats: Arc<PeerCounters>,
+    board: PeerBoard,
+    closed_sent: bool,
+}
+
+impl ForwardTeardown {
+    fn remove_from_board(&self) {
+        let mut board = self.board.lock().unwrap_or_else(|e| e.into_inner());
+        self.stats
+            .closed
+            .store(true, std::sync::atomic::Ordering::Release);
+        if board
+            .get(&self.peer)
+            .is_some_and(|entry| Arc::ptr_eq(entry, &self.stats))
+        {
+            board.remove(&self.peer);
+        }
+    }
+
+    fn send_closed(&mut self, remote: bool) {
+        if self.closed_sent {
+            return;
+        }
+        self.closed_sent = true;
+        self.remove_from_board();
+        let _ = self.tx.send(Cmd::Closed {
+            peer: self.peer,
+            remote,
+        });
+    }
+}
+
+impl Drop for ForwardTeardown {
+    fn drop(&mut self) {
+        self.send_closed(false);
+    }
+}
+
+/// Reads one channel and feeds decoded messages to the actor. A data message counts as in
+/// processing from here until the actor has verified and stored it (JS `dataProcessing`),
+/// and an answered request leaves `inflight` as soon as its reply arrives here.
+async fn forward(
+    mut channel: protomux::Channel,
+    peer: PeerId,
+    tx: mpsc::UnboundedSender<Cmd>,
+    stats: Arc<PeerCounters>,
+    board: PeerBoard,
+) {
+    let mut teardown = ForwardTeardown {
+        peer,
+        tx: tx.clone(),
+        stats: stats.clone(),
+        board,
+        closed_sent: false,
+    };
     while let Some(ev) = channel.recv().await {
-        let cmd = match ev {
-            Event::Opened { handshake } => Cmd::Opened { peer, handshake },
+        match ev {
+            Event::Opened { handshake } => {
+                if tx.send(Cmd::Opened { peer, handshake }).is_err() {
+                    break;
+                }
+            }
             Event::Message(m) => match decode_wire(m.kind, m.data.clone()) {
-                Ok(Some(msg)) => Cmd::Wire { peer, msg },
+                Ok(Some(msg)) => {
+                    let is_data = matches!(msg, Wire::Data(_));
+                    let reply_rid = match &msg {
+                        Wire::Data(d) if d.request > 0 => Some(d.request),
+                        Wire::NoData(m) if m.request > 0 => Some(m.request),
+                        _ => None,
+                    };
+                    stats.on_reply(reply_rid, is_data);
+                    if tx.send(Cmd::Wire { peer, msg }).is_err() {
+                        break;
+                    }
+                }
                 Ok(None) => continue,
                 Err(_) => {
                     channel.mux().destroy();
                     break;
                 }
             },
-            Event::Closed { remote } => Cmd::Closed { peer, remote },
-        };
-        if tx.send(cmd).is_err() {
-            break;
+            Event::Closed { remote } => {
+                teardown.send_closed(remote);
+                break;
+            }
         }
     }
 }
@@ -3916,6 +4222,64 @@ fn matching_request(req: &Req, data: &Data) -> bool {
         return false;
     }
     req.fork == data.fork
+}
+
+/// True when `data` supplied the exact proof depth we requested for a block or hash (standalone,
+/// combined with a seek proof, and/or combined with an upgrade whose `start` is past the
+/// requested node) and verification stopped at the expected local anchor node (`missing`) that a
+/// concurrent local `clear()` deleted while the request was in flight.
+fn is_cleared_local_anchor(req: &Req, data: &Data, missing: u64) -> bool {
+    let (start_index, last_index, asked_nodes, provided_nodes) = match (&req.block, &data.block) {
+        (Some(rb), Some(db)) if rb.index == db.index => {
+            (2 * rb.index, rb.index, rb.nodes, db.nodes.len())
+        }
+        (None, None) => match (&req.hash, &data.hash) {
+            (Some(rh), Some(dh)) if rh.index == dh.index => {
+                // Hash proofs include the target node itself plus sibling nodes.
+                (
+                    rh.index,
+                    flat_tree::right_span(rh.index) / 2,
+                    rh.nodes,
+                    dh.nodes.len().saturating_sub(1),
+                )
+            }
+            _ => return false,
+        },
+        _ => return false,
+    };
+    // When an upgrade is attached, only nodes strictly below `upgrade.start` are verified
+    // against a local anchor node (matching `merkle::proof`); nodes at or above `upgrade.start`
+    // are anchored by the upgrade proof itself, so a missing local node cannot be from `clear()`.
+    if let Some(start) = req
+        .upgrade
+        .as_ref()
+        .map(|u| u.start)
+        .or_else(|| data.upgrade.as_ref().map(|u| u.start))
+        && last_index >= start
+    {
+        return false;
+    }
+    // When a seek proof is attached, `block_and_seek_proof()` replaces one sibling along the
+    // `asked_nodes` ascent with `seek.nodes`, so `provided_nodes` is `asked_nodes - 1` (and
+    // `verify_tree_cached()` already authenticated `seek.nodes` into that sibling before
+    // reaching `missing`).
+    let seek_replaced_sibling = match (&req.seek, &data.seek) {
+        (Some(_), Some(s)) if !s.nodes.is_empty() => 1u64,
+        (_, None) => 0u64,
+        _ => return false,
+    };
+    let expected_nodes = match asked_nodes.checked_sub(seek_replaced_sibling) {
+        Some(n) => n,
+        None => return false,
+    };
+    if asked_nodes > 64 || provided_nodes as u64 != expected_nodes {
+        return false;
+    }
+    let mut ite = flat_tree::Iter::new(start_index);
+    for _ in 0..asked_nodes {
+        ite.parent();
+    }
+    ite.index == missing
 }
 
 fn is_plain_block(d: &Data, fork: u64) -> bool {
@@ -4464,6 +4828,2357 @@ mod tests {
             }
         }
         assert!(saw_verify_err, "expected CoreEvent::VerificationError");
+        a.destroy();
+    }
+
+    #[tokio::test]
+    async fn peer_stats_excludes_unverified_channels_until_capability_admitted() {
+        let (_dir, core) = writer_core(39, &[b"block"]).await;
+        let (mut actor, _rx) = test_actor(&core);
+        let board = actor.board.clone();
+        let peer_key = [0x51; 32];
+        let ((ar, aw), (br, bw)) = protomux::memory::duplex(16);
+        let info = protomux::StreamInfo {
+            handshake_hash: Some([9; 64]),
+            remote_public_key: Some(peer_key),
+            ..Default::default()
+        };
+        let a = Mux::new(ar, aw, info.clone());
+        let b = Mux::new(br, bw, info);
+
+        assert!(actor.make_peer(&core, &a));
+        assert!(
+            board.lock().unwrap().is_empty(),
+            "unverified channel must not appear in peer_stats before capability check"
+        );
+
+        // Invalid capability must not publish stats.
+        let bad_hs = encode(&Handshake {
+            seeks: true,
+            capability: [0xee; 32],
+        });
+        actor.on_open(&core, 0, bad_hs);
+        assert!(
+            board.lock().unwrap().is_empty(),
+            "invalid capability must not publish peer_stats"
+        );
+        a.destroy();
+        b.destroy();
+
+        // A valid capability admits the peer and publishes stats.
+        let ((ar2, aw2), (br2, bw2)) = protomux::memory::duplex(16);
+        let info2 = protomux::StreamInfo {
+            handshake_hash: Some([10; 64]),
+            remote_public_key: Some(peer_key),
+            ..Default::default()
+        };
+        let a2 = Mux::new(ar2, aw2, info2.clone());
+        let b2 = Mux::new(br2, bw2, info2);
+        actor.peers[0] = None;
+        assert!(actor.make_peer(&core, &a2));
+        assert!(board.lock().unwrap().is_empty());
+
+        let good_hs = encode(&Handshake {
+            seeks: true,
+            capability: crypto::replicate_capability(true, core.key(), &[10; 64]),
+        });
+        actor.on_open(&core, 0, good_hs);
+        assert_eq!(board.lock().unwrap().len(), 1);
+        a2.destroy();
+        b2.destroy();
+    }
+
+    #[tokio::test]
+    async fn peer_stats_removes_counters_on_disconnect_without_polling() {
+        let (_dir, core) = writer_core(40, &[b"block"]).await;
+        let (mut actor, _rx) = test_actor(&core);
+        let board = actor.board.clone();
+
+        for i in 0..8u8 {
+            let ((ar, aw), (br, bw)) = protomux::memory::duplex(16);
+            let info = protomux::StreamInfo {
+                handshake_hash: Some([i; 64]),
+                remote_public_key: Some([i; 32]),
+                ..Default::default()
+            };
+            let a = Mux::new(ar, aw, info.clone());
+            let b = Mux::new(br, bw, info);
+            assert!(actor.make_peer(&core, &a));
+            let id = actor
+                .peers
+                .iter()
+                .position(Option::is_some)
+                .expect("peer slot");
+            let good_hs = encode(&Handshake {
+                seeks: true,
+                capability: crypto::replicate_capability(true, core.key(), &[i; 64]),
+            });
+            actor.on_open(&core, id, good_hs);
+            assert_eq!(board.lock().unwrap().len(), 1);
+
+            // Disconnect without ever calling peer_stats().
+            actor.on_close(&core, id, true);
+            assert_eq!(
+                board.lock().unwrap().len(),
+                0,
+                "disconnected peer counters must be removed immediately without polling peer_stats()"
+            );
+            a.destroy();
+            b.destroy();
+        }
+    }
+
+    #[tokio::test]
+    async fn peer_stats_queued_reply_does_not_double_count_as_inflight() {
+        let (_dir, core) = writer_core(41, &[b"hello"]).await;
+        let replicator = core.replicator();
+        let peer_key = [0x61; 32];
+        let ((ar, aw), (br, bw)) = protomux::memory::duplex(16);
+        let info_a = protomux::StreamInfo {
+            is_initiator: true,
+            handshake_hash: Some([11; 64]),
+            remote_public_key: Some(peer_key),
+        };
+        let info_b = protomux::StreamInfo {
+            is_initiator: false,
+            handshake_hash: Some([11; 64]),
+            remote_public_key: Some([0x62; 32]),
+        };
+        let a = Mux::new(ar, aw, info_a);
+        let b = Mux::new(br, bw, info_b);
+
+        // Create a standalone actor backed by a fresh replicator-like board so we control
+        // exact timing between `forward` queuing a Data reply and the actor handling it.
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut actor = Actor::new(
+            Arc::downgrade(&core.inner),
+            *core.discovery_key(),
+            tx,
+            Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        );
+        let rep = Replicator {
+            tx: actor.tx.clone(),
+            dk: *core.discovery_key(),
+            finding: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            shared: replicator.shared.clone(),
+            board: actor.board.clone(),
+        };
+
+        assert!(actor.make_peer(&core, &a));
+        let remote_hs = encode(&Handshake {
+            seeks: true,
+            capability: crypto::replicate_capability(false, core.key(), &[11; 64]),
+        });
+        let remote = b
+            .open_channel(ChannelOptions {
+                id: Some(core.discovery_key()),
+                handshake: &remote_hs,
+                ..ChannelOptions::new(PROTOCOL)
+            })
+            .unwrap();
+
+        // Wait for forward() to deliver Cmd::Opened and admit the peer.
+        let opened = tokio::time::timeout(WAIT, rx.recv())
+            .await
+            .expect("opened timeout")
+            .expect("opened cmd");
+        actor.handle(&core, opened).await;
+        assert_eq!(rep.peer_stats().len(), 1);
+
+        // Send a request to peer 0: inflight becomes 1, data_processing is 0.
+        let rid = actor
+            .send_request(&core, block_req(0, 0))
+            .expect("sent req");
+        let stats = rep.peer_stats();
+        assert_eq!(
+            stats,
+            vec![PeerStats {
+                remote_public_key: Some(peer_key),
+                inflight: 1,
+                data_processing: 0,
+            }]
+        );
+        assert!(stats[0].inflight + stats[0].data_processing <= 1);
+
+        // Remote sends the Data reply matching `rid`. Do NOT run actor.handle() yet so
+        // the reply sits queued in `rx` (modeling an actor busy on a slow storage commit).
+        let reply = Data {
+            request: rid,
+            fork: 0,
+            block: Some(crate::messages::DataBlock {
+                index: 0,
+                value: Bytes::from_static(b"hello"),
+                nodes: vec![],
+            }),
+            ..Default::default()
+        };
+        remote.send(MSG_DATA, &reply);
+
+        // Wait until forward() receives and queues Cmd::Wire(Wire::Data).
+        let queued = tokio::time::timeout(WAIT, rx.recv())
+            .await
+            .expect("data timeout")
+            .expect("data cmd");
+
+        // While the reply is queued / in data_processing (before actor handles it),
+        // it must NOT still be counted as unanswered `inflight`!
+        let stats = rep.peer_stats();
+        assert_eq!(
+            stats,
+            vec![PeerStats {
+                remote_public_key: Some(peer_key),
+                inflight: 0,
+                data_processing: 1,
+            }],
+            "queued reply must transition from inflight to data_processing without double-counting"
+        );
+        assert!(stats[0].inflight + stats[0].data_processing <= 1);
+
+        // Once the actor processes the reply, both counters return to 0.
+        actor.handle(&core, queued).await;
+        let stats = rep.peer_stats();
+        assert_eq!(
+            stats,
+            vec![PeerStats {
+                remote_public_key: Some(peer_key),
+                inflight: 0,
+                data_processing: 0,
+            }]
+        );
+        assert!(stats[0].inflight + stats[0].data_processing <= 1);
+
+        // Two requests inflight, one answered with Data and queued, one still unanswered:
+        // visible inflight must be 1 (only the unanswered one) and data_processing must be 1.
+        let rid1 = actor.send_request(&core, block_req(0, 0)).expect("req 1");
+        let rid2 = actor.send_request(&core, block_req(0, 0)).expect("req 2");
+        assert_eq!(
+            rep.peer_stats(),
+            vec![PeerStats {
+                remote_public_key: Some(peer_key),
+                inflight: 2,
+                data_processing: 0,
+            }]
+        );
+        let reply1 = Data {
+            request: rid1,
+            fork: 0,
+            block: Some(crate::messages::DataBlock {
+                index: 0,
+                value: Bytes::from_static(b"hello"),
+                nodes: vec![],
+            }),
+            ..Default::default()
+        };
+        remote.send(MSG_DATA, &reply1);
+        let queued1 = tokio::time::timeout(WAIT, rx.recv())
+            .await
+            .expect("data1 timeout")
+            .expect("data1 cmd");
+        assert_eq!(
+            rep.peer_stats(),
+            vec![PeerStats {
+                remote_public_key: Some(peer_key),
+                inflight: 1,
+                data_processing: 1,
+            }]
+        );
+        actor.handle(&core, queued1).await;
+        assert_eq!(
+            rep.peer_stats(),
+            vec![PeerStats {
+                remote_public_key: Some(peer_key),
+                inflight: 1,
+                data_processing: 0,
+            }]
+        );
+
+        // Second request answered with NoData and queued: visible inflight drops to 0 immediately.
+        remote.send(
+            MSG_NO_DATA,
+            &NoData {
+                request: rid2,
+                reason: 0,
+            },
+        );
+        let queued2 = tokio::time::timeout(WAIT, rx.recv())
+            .await
+            .expect("nodata timeout")
+            .expect("nodata cmd");
+        assert_eq!(
+            rep.peer_stats(),
+            vec![PeerStats {
+                remote_public_key: Some(peer_key),
+                inflight: 0,
+                data_processing: 0,
+            }]
+        );
+        actor.handle(&core, queued2).await;
+        assert_eq!(
+            rep.peer_stats(),
+            vec![PeerStats {
+                remote_public_key: Some(peer_key),
+                inflight: 0,
+                data_processing: 0,
+            }]
+        );
+
+        a.destroy();
+        b.destroy();
+    }
+
+    #[tokio::test]
+    async fn peer_stats_late_reply_to_cancelled_request_preserves_live_inflight() {
+        let (_dir, core) = writer_core(42, &[b"hello", b"world"]).await;
+        let replicator = core.replicator();
+        let peer_key = [0x71; 32];
+        let ((ar, aw), (br, bw)) = protomux::memory::duplex(16);
+        let info_a = protomux::StreamInfo {
+            is_initiator: true,
+            handshake_hash: Some([12; 64]),
+            remote_public_key: Some(peer_key),
+        };
+        let info_b = protomux::StreamInfo {
+            is_initiator: false,
+            handshake_hash: Some([12; 64]),
+            remote_public_key: Some([0x72; 32]),
+        };
+        let a = Mux::new(ar, aw, info_a);
+        let b = Mux::new(br, bw, info_b);
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut actor = Actor::new(
+            Arc::downgrade(&core.inner),
+            *core.discovery_key(),
+            tx,
+            Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        );
+        let rep = Replicator {
+            tx: actor.tx.clone(),
+            dk: *core.discovery_key(),
+            finding: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            shared: replicator.shared.clone(),
+            board: actor.board.clone(),
+        };
+
+        assert!(actor.make_peer(&core, &a));
+        let remote_hs = encode(&Handshake {
+            seeks: true,
+            capability: crypto::replicate_capability(false, core.key(), &[12; 64]),
+        });
+        let remote = b
+            .open_channel(ChannelOptions {
+                id: Some(core.discovery_key()),
+                handshake: &remote_hs,
+                ..ChannelOptions::new(PROTOCOL)
+            })
+            .unwrap();
+
+        let opened = tokio::time::timeout(WAIT, rx.recv())
+            .await
+            .expect("opened timeout")
+            .expect("opened cmd");
+        actor.handle(&core, opened).await;
+
+        // Send two requests to peer 0; cancel rid1 (e.g. another peer served block 0) while
+        // rid2 remains genuinely unanswered.
+        let rid1 = actor.send_request(&core, block_req(0, 0)).expect("req 1");
+        let _rid2 = actor.send_request(&core, block_req(0, 1)).expect("req 2");
+        assert_eq!(rep.peer_stats()[0].inflight, 2);
+
+        actor.cancel_request(&core, rid1);
+        assert_eq!(rep.peer_stats()[0].inflight, 1);
+
+        // Peer sends a late Data reply for the already-cancelled rid1. While it sits queued
+        // in rx, rid2 is still unanswered, so peer_stats() MUST still report inflight == 1.
+        let late = Data {
+            request: rid1,
+            fork: 0,
+            block: Some(crate::messages::DataBlock {
+                index: 0,
+                value: Bytes::from_static(b"hello"),
+                nodes: vec![],
+            }),
+            ..Default::default()
+        };
+        remote.send(MSG_DATA, &late);
+        let queued_late = tokio::time::timeout(WAIT, rx.recv())
+            .await
+            .expect("late data timeout")
+            .expect("late data cmd");
+        assert_eq!(
+            rep.peer_stats(),
+            vec![PeerStats {
+                remote_public_key: Some(peer_key),
+                inflight: 1,
+                data_processing: 1,
+            }],
+            "late reply to cancelled request must not hide another unanswered inflight request"
+        );
+
+        // Once processed, data_processing returns to 0 and rid2 stays inflight == 1.
+        actor.handle(&core, queued_late).await;
+        assert_eq!(
+            rep.peer_stats(),
+            vec![PeerStats {
+                remote_public_key: Some(peer_key),
+                inflight: 1,
+                data_processing: 0,
+            }]
+        );
+
+        // Same check for a late NoData reply to a cancelled request.
+        remote.send(
+            MSG_NO_DATA,
+            &NoData {
+                request: rid1,
+                reason: 0,
+            },
+        );
+        let queued_late_nodata = tokio::time::timeout(WAIT, rx.recv())
+            .await
+            .expect("late nodata timeout")
+            .expect("late nodata cmd");
+        assert_eq!(
+            rep.peer_stats(),
+            vec![PeerStats {
+                remote_public_key: Some(peer_key),
+                inflight: 1,
+                data_processing: 0,
+            }],
+            "late NoData for cancelled request must not hide another unanswered inflight request"
+        );
+        actor.handle(&core, queued_late_nodata).await;
+        assert_eq!(rep.peer_stats()[0].inflight, 1);
+
+        a.destroy();
+        b.destroy();
+    }
+
+    #[tokio::test]
+    async fn peer_stats_removes_counters_on_reader_decode_error() {
+        let (_dir, core) = writer_core(43, &[b"block"]).await;
+        let replicator = core.replicator();
+        let peer_key = [0x81; 32];
+        let ((ar, aw), (br, bw)) = protomux::memory::duplex(16);
+        let info_a = protomux::StreamInfo {
+            is_initiator: true,
+            handshake_hash: Some([13; 64]),
+            remote_public_key: Some(peer_key),
+        };
+        let info_b = protomux::StreamInfo {
+            is_initiator: false,
+            handshake_hash: Some([13; 64]),
+            remote_public_key: Some([0x82; 32]),
+        };
+        let a = Mux::new(ar, aw, info_a);
+        let b = Mux::new(br, bw, info_b);
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut actor = Actor::new(
+            Arc::downgrade(&core.inner),
+            *core.discovery_key(),
+            tx,
+            Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        );
+        let rep = Replicator {
+            tx: actor.tx.clone(),
+            dk: *core.discovery_key(),
+            finding: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            shared: replicator.shared.clone(),
+            board: actor.board.clone(),
+        };
+
+        assert!(actor.make_peer(&core, &a));
+        let remote_hs = encode(&Handshake {
+            seeks: true,
+            capability: crypto::replicate_capability(false, core.key(), &[13; 64]),
+        });
+        let remote = b
+            .open_channel(ChannelOptions {
+                id: Some(core.discovery_key()),
+                handshake: &remote_hs,
+                ..ChannelOptions::new(PROTOCOL)
+            })
+            .unwrap();
+
+        let opened = tokio::time::timeout(WAIT, rx.recv())
+            .await
+            .expect("opened timeout")
+            .expect("opened cmd");
+        actor.handle(&core, opened).await;
+        assert_eq!(rep.peer_stats().len(), 1);
+
+        // Send a truncated/corrupt MSG_DATA frame so decode_wire returns Err in forward().
+        remote.send_raw(MSG_DATA, &[0xff, 0xff]);
+
+        // Reader must deliver Cmd::Closed on decode error instead of silently exiting.
+        let closed = tokio::time::timeout(Duration::from_millis(500), rx.recv())
+            .await
+            .expect("reader decode error must send Cmd::Closed without hanging")
+            .expect("closed cmd");
+        assert!(
+            matches!(closed, Cmd::Closed { peer: 0, .. }),
+            "expected Cmd::Closed for peer 0"
+        );
+        actor.handle(&core, closed).await;
+        assert!(
+            rep.peer_stats().is_empty(),
+            "peer counters must be removed after reader decode error"
+        );
+        assert!(
+            actor.board.lock().unwrap().is_empty(),
+            "board must drop counters on reader decode error"
+        );
+
+        a.destroy();
+        b.destroy();
+    }
+
+    #[tokio::test]
+    async fn storage_write_error_does_not_emit_verification_error() {
+        let (_dir, core) = writer_core(44, &[b"block"]).await;
+        let mut events = core.events();
+        let (mut actor, _rx) = test_actor(&core);
+        let peer_key = [0x91; 32];
+        let (id, a, _remote) = add_peer(&mut actor, &core, peer_key);
+
+        actor.after_verify(
+            &core,
+            id,
+            None,
+            None,
+            Data::default(),
+            Err(CoreError::Storage(crate::storage::StorageError::Rocks(
+                "disk full".into(),
+            ))),
+        );
+
+        assert!(
+            actor.peer(id).unwrap().paused,
+            "peer must pause on local storage failure"
+        );
+        while let Ok(ev) = events.try_recv() {
+            assert!(
+                !matches!(ev, CoreEvent::VerificationError { .. }),
+                "local storage failure must not emit VerificationError, got: {ev:?}"
+            );
+        }
+        a.destroy();
+    }
+
+    #[tokio::test]
+    async fn invalid_fork_proof_emits_verification_error() {
+        let (_dir, core) = writer_core(45, &[b"block"]).await;
+        let mut events = core.events();
+        let (mut actor, _rx) = test_actor(&core);
+        let peer_key = [0x92; 32];
+        let (id, a, _remote) = add_peer(&mut actor, &core, peer_key);
+
+        // Forge a higher-fork upgrade proof with an invalid signature so verify_reorg fails.
+        let bad_reorg = Data {
+            request: 0,
+            fork: core.fork() + 1,
+            upgrade: Some(crate::messages::DataUpgrade {
+                start: 0,
+                length: 1,
+                nodes: vec![],
+                additional_nodes: vec![],
+                signature: Some(Bytes::from_static(&[0u8; 64])),
+            }),
+            ..Default::default()
+        };
+        actor
+            .handle(
+                &core,
+                Cmd::Wire {
+                    peer: id,
+                    msg: Wire::Data(Box::new(bad_reorg)),
+                },
+            )
+            .await;
+
+        assert!(
+            actor.peer(id).unwrap().paused,
+            "peer must pause on invalid fork proof"
+        );
+        let mut saw_verify_err = false;
+        while let Ok(ev) = events.try_recv() {
+            if let CoreEvent::VerificationError { from, message } = ev {
+                assert_eq!(from, Some(peer_key));
+                assert!(!message.is_empty());
+                saw_verify_err = true;
+            }
+        }
+        assert!(
+            saw_verify_err,
+            "invalid fork proof must emit CoreEvent::VerificationError"
+        );
+        a.destroy();
+    }
+
+    #[tokio::test]
+    async fn local_tree_read_storage_error_does_not_emit_verification_error() {
+        let (_dir, core) = writer_core(46, &[b"block"]).await;
+        let mut events = core.events();
+        let (mut actor, _rx) = test_actor(&core);
+        let peer_key = [0x93; 32];
+        let (id, a, _remote) = add_peer(&mut actor, &core, peer_key);
+
+        actor.after_verify(
+            &core,
+            id,
+            None,
+            None,
+            Data::default(),
+            Err(CoreError::Merkle(merkle::MerkleError::Storage(
+                "rocksdb read io error".into(),
+            ))),
+        );
+
+        assert!(
+            actor.peer(id).unwrap().paused,
+            "peer must pause on local tree-read storage failure"
+        );
+        while let Ok(ev) = events.try_recv() {
+            assert!(
+                !matches!(ev, CoreEvent::VerificationError { .. }),
+                "local tree-read storage error must not emit VerificationError, got: {ev:?}"
+            );
+        }
+        a.destroy();
+    }
+
+    #[tokio::test]
+    async fn concurrent_clear_during_proof_generation_does_not_emit_invalid_request() {
+        let (_dir, core) = writer_core(47, &[b"block0", b"block1"]).await;
+        let mut events = core.events();
+        let (mut actor, _rx) = test_actor(&core);
+        let peer_key = [0x94; 32];
+        let (id, a, mut remote) = add_peer(&mut actor, &core, peer_key);
+
+        // Simulate a peer requesting block 0 after availability passed, then a concurrent local
+        // clear(0, 1) removes the block (and/or its tree node) before proof_for() finishes.
+        let req = Request {
+            id: 7,
+            fork: core.fork(),
+            block: Some(RequestBlock { index: 0, nodes: 0 }),
+            ..Default::default()
+        };
+        let seq = actor.next_id();
+        actor
+            .peer_mut(id)
+            .unwrap()
+            .remote_requests
+            .insert(req.id, (seq, req.clone()));
+
+        core.clear(0, 1).await.unwrap();
+        let (tree_length, proof_result) = core.proof_for_with_length(
+            &ProofRequest {
+                block: req.block,
+                hash: req.hash,
+                seek: req.seek,
+                upgrade: req.upgrade,
+            },
+            req.manifest,
+        );
+        assert!(
+            proof_result.is_err(),
+            "cleared block must fail proof_for with NotFound or MissingNode"
+        );
+
+        actor.answer_request(&core, id, seq, &req, tree_length, proof_result.map(Some));
+
+        assert_eq!(
+            actor.peer(id).unwrap().invalid_requests,
+            0,
+            "local clear during proof generation must not penalize innocent peer"
+        );
+        while let Ok(ev) = events.try_recv() {
+            assert!(
+                !matches!(ev, CoreEvent::InvalidRequest { .. }),
+                "local clear during proof generation must not emit InvalidRequest, got: {ev:?}"
+            );
+        }
+
+        // Peer must receive NoData with NOT_AVAILABLE, not INVALID_REQUEST.
+        let raw = next_message(&mut remote, MSG_NO_DATA).await;
+        let nd: NoData = decode(raw).unwrap();
+        assert_eq!(nd.request, req.id);
+        assert_eq!(nd.reason, NOT_AVAILABLE);
+
+        a.destroy();
+    }
+
+    #[tokio::test]
+    async fn local_storage_error_clears_request_tracking_before_id_reuse() {
+        let (_wdir, writer) = writer_core(48, &[b"b0", b"b1", b"b2", b"b3"]).await;
+        let rdir = tempfile::tempdir().unwrap();
+        let rstore = crate::storage::Store::open(rdir.path()).unwrap();
+        let reader = Core::open(
+            &rstore,
+            crate::CoreOptions {
+                key: Some(*writer.key()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        // Sync reader's tree length to 4 without downloading blocks 0 or 1.
+        let upgrade_proof = writer
+            .proof_for(
+                &ProofRequest {
+                    upgrade: Some(RequestUpgrade {
+                        start: 0,
+                        length: 4,
+                    }),
+                    ..Default::default()
+                },
+                true,
+            )
+            .unwrap();
+        reader.verify(upgrade_proof, None).await.unwrap();
+        assert_eq!(reader.length(), 4);
+
+        let (mut actor, _rx) = test_actor(&reader);
+        let (p0, a0, _r0) = add_peer(&mut actor, &reader, [0xa0; 32]);
+        let (p1, a1, _r1) = add_peer(&mut actor, &reader, [0xa1; 32]);
+        for id in [p0, p1] {
+            actor.handle(&reader, sync(id, 0, 4)).await;
+            actor
+                .handle(
+                    &reader,
+                    Cmd::Wire {
+                        peer: id,
+                        msg: Wire::Range(Range {
+                            drop: false,
+                            start: 0,
+                            length: 4,
+                        }),
+                    },
+                )
+                .await;
+        }
+
+        // Request block 0 (waiter 1). With 2 active peers, `add_block` sends the primary
+        // request to one peer and may also hotswap-send a duplicate to the second idle peer;
+        // fail the first request (`rid_a`) with a local storage error so `rid_a` is freed,
+        // and leave block 0 waiting (if a hotswap copy existed on the other peer, cancel that
+        // peer first or ensure only the unpaused peer handles the next request).
+        let (reply0, _rx0) = oneshot::channel();
+        actor.add_block(&reader, 0, 1, reply0);
+        // Pick the request sent to one peer; pause the other peer beforehand if hotswap
+        // duplicated block 0, or keep a single deterministic inflight request on `peer_a`.
+        let block0_rids = actor.blocks.get(&0).unwrap().inflight.clone();
+        let rid_a = block0_rids[0];
+        let peer_a = actor.inflight.get(rid_a).unwrap().peer;
+        let peer_b = if peer_a == p0 { p1 } else { p0 };
+        // If hotswap sent a second request for block 0 to peer_b, finish it with NoData so
+        // only `rid_a` is in flight for block 0 and `rid_a` is the sole freed ID.
+        for &extra_rid in &block0_rids[1..] {
+            let extra_peer = actor.inflight.get(extra_rid).unwrap().peer;
+            let extra_req = actor.on_request_roundtrip(&reader, extra_rid);
+            actor.on_no_data_inner(&reader, extra_peer, Some(extra_rid), extra_req.as_ref(), 0);
+        }
+        // Clear any freed IDs from hotswap cleanup so `rid_a` is the next ID allocated on reuse.
+        actor.inflight.free.clear();
+        // Keep `peer_b` paused until after we finish `rid_a` so `after_verify` doesn't race.
+        actor.peer_mut(peer_b).unwrap().paused = true;
+
+        let req_a = actor.on_request_roundtrip(&reader, rid_a).unwrap();
+
+        // Pause `peer_a` before injecting the error so `after_verify` clears `rid_a` from
+        // `blocks[0].inflight` without immediately reusing `rid_a` on `peer_a`, letting us
+        // deterministically reuse `rid_a` for block 1 on `peer_b` below.
+        actor.peer_mut(peer_a).unwrap().paused = true;
+        actor.after_verify(
+            &reader,
+            peer_a,
+            Some(rid_a),
+            Some(req_a),
+            Data::default(),
+            Err(CoreError::Merkle(merkle::MerkleError::Storage(
+                "local read io error".into(),
+            ))),
+        );
+
+        // Unpause `peer_b` and send block 1 directly via `send_block_request` (avoiding the
+        // randomized `self.queued` order between block 0 and block 1). The freed wire ID
+        // `rid_a` MUST be reused deterministically for block 1!
+        actor.peer_mut(peer_b).unwrap().paused = false;
+        let (reply1, _rx1) = oneshot::channel();
+        actor.blocks.insert(
+            1,
+            BlockReq {
+                priority: 1,
+                waiters: vec![(2, reply1)],
+                inflight: vec![],
+                queued: false,
+                hotswap: None,
+            },
+        );
+        let req_b = actor.make_request(&reader, peer_b, false, 1, 2).unwrap();
+        assert!(actor.send_block_request(&reader, req_b, 1));
+        let rid_b = actor.blocks.get(&1).unwrap().inflight[0];
+        assert_eq!(
+            rid_b, rid_a,
+            "expected freed wire request ID to be reused for block 1"
+        );
+        assert!(
+            actor.inflight.get(rid_b).is_some(),
+            "block 1 request must be active in inflight"
+        );
+
+        // Now cancel/time out block 0 (waiter 1): must NOT cancel unrelated block 1's reused ID!
+        actor.cancel(&reader, 1);
+        assert!(
+            actor
+                .inflight
+                .get(rid_b)
+                .is_some_and(|r| r.block.is_some_and(|b| b.index == 1)),
+            "cancelling block 0 after a local storage error must not cancel unrelated block 1 reusing the freed request ID"
+        );
+
+        a0.destroy();
+        a1.destroy();
+    }
+
+    #[tokio::test]
+    async fn concurrent_clear_during_verify_retries_without_verification_error_while_forged_proof_emits()
+     {
+        let (_wdir, writer) = writer_core(49, &[b"b0", b"b1", b"b2", b"b3"]).await;
+        let rdir = tempfile::tempdir().unwrap();
+        let rstore = crate::storage::Store::open(rdir.path()).unwrap();
+        let reader = Core::open(
+            &rstore,
+            crate::CoreOptions {
+                key: Some(*writer.key()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        // Sync reader with length=4 and download block 0 so local storage holds sibling node 2
+        // (and node 1, etc.) needed to verify block 1 with `nodes = 0`.
+        let p0 = writer
+            .proof_for(
+                &ProofRequest {
+                    block: Some(RequestBlock { index: 0, nodes: 2 }),
+                    upgrade: Some(RequestUpgrade {
+                        start: 0,
+                        length: 4,
+                    }),
+                    ..Default::default()
+                },
+                true,
+            )
+            .unwrap();
+        reader.verify(p0, None).await.unwrap();
+        assert!(reader.has(0) && !reader.has(1));
+
+        let mut events = reader.events();
+        let (mut actor, _rx) = test_actor(&reader);
+        let peer_key = [0xa2; 32];
+        let (id, a, mut remote) = add_peer(&mut actor, &reader, peer_key);
+        actor.handle(&reader, sync(id, 0, 4)).await;
+        actor
+            .handle(
+                &reader,
+                Cmd::Wire {
+                    peer: id,
+                    msg: Wire::Range(Range {
+                        drop: false,
+                        start: 0,
+                        length: 4,
+                    }),
+                },
+            )
+            .await;
+
+        // Reader requests block 1. Because sibling node 2 is locally present, missing_nodes == 0.
+        let (reply1, _rx1) = oneshot::channel();
+        actor.add_block(&reader, 1, 10, reply1);
+        let rid = actor.blocks.get(&1).unwrap().inflight[0];
+        let sent_req = actor.inflight.get(rid).unwrap().wire(rid);
+        let asked_nodes = sent_req.block.unwrap().nodes;
+        assert_eq!(asked_nodes, 0, "node 2 is present locally before clear");
+        // Drain the initial MSG_REQUEST sent on the wire.
+        let _ = next_message(&mut remote, MSG_REQUEST).await;
+
+        // Peer builds a valid proof for exactly what we asked (`nodes = 0`).
+        let mut valid_reply = writer
+            .proof_for(
+                &ProofRequest {
+                    block: Some(RequestBlock {
+                        index: 1,
+                        nodes: asked_nodes,
+                    }),
+                    ..Default::default()
+                },
+                false,
+            )
+            .unwrap();
+        valid_reply.request = rid;
+
+        // Concurrently, local clear(0, 1) removes block 0 and its tree node 2 before reply arrives.
+        reader.clear(0, 1).await.unwrap();
+
+        // Deliver the valid reply: verification hits MissingNode(2) because we cleared locally.
+        actor
+            .handle(
+                &reader,
+                Cmd::Wire {
+                    peer: id,
+                    msg: Wire::Data(Box::new(valid_reply)),
+                },
+            )
+            .await;
+
+        assert!(
+            !actor.peer(id).unwrap().paused,
+            "peer must not be paused when local clear removed a verification node"
+        );
+        while let Ok(ev) = events.try_recv() {
+            assert!(
+                !matches!(ev, CoreEvent::VerificationError { .. }),
+                "concurrent local clear deleting verification node must not emit VerificationError, got: {ev:?}"
+            );
+        }
+
+        // Actor must retry block 1 with updated proof requirements (`nodes > 0`).
+        let raw_retry = next_message(&mut remote, MSG_REQUEST).await;
+        let retry_req: Request = decode(raw_retry).unwrap();
+        assert_eq!(retry_req.block.unwrap().index, 1);
+        assert!(
+            retry_req.block.unwrap().nodes > 0,
+            "retry request must ask for the newly missing proof nodes"
+        );
+
+        // Now deliver a genuinely incomplete peer proof (0 nodes when retry_req asked for >0):
+        // this MUST still emit VerificationError and pause the peer!
+        let bad_reply = Data {
+            request: retry_req.id,
+            fork: 0,
+            block: Some(crate::messages::DataBlock {
+                index: 1,
+                value: Bytes::from_static(b"b1"),
+                nodes: vec![],
+            }),
+            ..Default::default()
+        };
+        actor
+            .handle(
+                &reader,
+                Cmd::Wire {
+                    peer: id,
+                    msg: Wire::Data(Box::new(bad_reply)),
+                },
+            )
+            .await;
+        assert!(
+            actor.peer(id).unwrap().paused,
+            "peer sending genuinely incomplete proof must still be paused"
+        );
+        let mut saw_verify_err = false;
+        while let Ok(ev) = events.try_recv() {
+            if let CoreEvent::VerificationError { from, message } = ev {
+                assert_eq!(from, Some(peer_key));
+                assert!(!message.is_empty());
+                saw_verify_err = true;
+            }
+        }
+        assert!(
+            saw_verify_err,
+            "genuinely incomplete peer proof must still emit CoreEvent::VerificationError"
+        );
+
+        a.destroy();
+    }
+
+    #[tokio::test]
+    async fn concurrent_clear_during_block_and_upgrade_verify_retries_without_verification_error() {
+        // Writer has 6 blocks; reader starts synced at length 4 with block 0 locally present
+        // (holding sibling node 2) so requesting block 1 with a combined upgrade (4 -> 6) asks
+        // for `nodes = 0`. A concurrent local `clear(0, 1)` deletes node 2 before the reply
+        // arrives, causing `verify()` to hit `MissingNode(2)`.
+        let (_wdir, writer) = writer_core(50, &[b"b0", b"b1", b"b2", b"b3", b"b4", b"b5"]).await;
+        let rdir = tempfile::tempdir().unwrap();
+        let rstore = crate::storage::Store::open(rdir.path()).unwrap();
+        let reader = Core::open(
+            &rstore,
+            crate::CoreOptions {
+                key: Some(*writer.key()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        // Sync reader to length 4 and download block 0 so local storage holds sibling node 2.
+        let writer_at_4 = {
+            let (_dir4, w4) = writer_core(50, &[b"b0", b"b1", b"b2", b"b3"]).await;
+            w4.proof_for(
+                &ProofRequest {
+                    block: Some(RequestBlock { index: 0, nodes: 2 }),
+                    upgrade: Some(RequestUpgrade {
+                        start: 0,
+                        length: 4,
+                    }),
+                    ..Default::default()
+                },
+                true,
+            )
+            .unwrap()
+        };
+        reader.verify(writer_at_4, None).await.unwrap();
+        assert_eq!(reader.length(), 4);
+        assert!(reader.has(0) && !reader.has(1));
+
+        let mut events = reader.events();
+        let (mut actor, _rx) = test_actor(&reader);
+        let peer_key = [0xa3; 32];
+        let (id, a, mut remote) = add_peer(&mut actor, &reader, peer_key);
+        // Queue block 1 first (making `is_downloading()` true so `close_if_idle` keeps the
+        // peer open), then deliver initial Sync(uploading=false) so `remote_length=6`,
+        // `length_acked=4`, `can_upgrade=true` and `self.upgrade` are recorded without sending
+        // a bare upgrade yet; then announce the range and flip uploading=true.
+        let (reply1, _rx1) = oneshot::channel();
+        actor.add_block(&reader, 1, 20, reply1);
+        actor
+            .handle(
+                &reader,
+                Cmd::Wire {
+                    peer: id,
+                    msg: Wire::Sync(Sync {
+                        fork: 0,
+                        length: 6,
+                        remote_length: 4,
+                        downloading: true,
+                        uploading: false,
+                        can_upgrade: true,
+                        has_manifest: true,
+                        allow_push: false,
+                    }),
+                },
+            )
+            .await;
+        actor
+            .handle(
+                &reader,
+                Cmd::Wire {
+                    peer: id,
+                    msg: Wire::Range(Range {
+                        drop: false,
+                        start: 0,
+                        length: 6,
+                    }),
+                },
+            )
+            .await;
+        actor
+            .handle(
+                &reader,
+                Cmd::Wire {
+                    peer: id,
+                    msg: Wire::Sync(Sync {
+                        fork: 0,
+                        length: 6,
+                        remote_length: 4,
+                        downloading: true,
+                        uploading: true,
+                        can_upgrade: true,
+                        has_manifest: true,
+                        allow_push: false,
+                    }),
+                },
+            )
+            .await;
+        let rid = actor.blocks.get(&1).unwrap().inflight[0];
+        let sent_req = actor.inflight.get(rid).unwrap().wire(rid);
+        assert_eq!(sent_req.block.unwrap().index, 1);
+        assert_eq!(sent_req.block.unwrap().nodes, 0);
+        assert_eq!(
+            sent_req.upgrade,
+            Some(RequestUpgrade {
+                start: 4,
+                length: 2,
+            })
+        );
+        // Drain the initial MSG_REQUEST sent on the wire.
+        let _ = next_message(&mut remote, MSG_REQUEST).await;
+
+        // Peer builds a valid combined block+upgrade proof for exactly what we asked.
+        let mut valid_reply = writer
+            .proof_for(
+                &ProofRequest {
+                    block: sent_req.block,
+                    upgrade: sent_req.upgrade,
+                    ..Default::default()
+                },
+                false,
+            )
+            .unwrap();
+        valid_reply.request = rid;
+        assert!(valid_reply.upgrade.is_some());
+
+        // Concurrently, local clear(0, 1) deletes block 0 and sibling node 2.
+        reader.clear(0, 1).await.unwrap();
+
+        // Deliver the valid combined reply: verification hits MissingNode(2).
+        actor
+            .handle(
+                &reader,
+                Cmd::Wire {
+                    peer: id,
+                    msg: Wire::Data(Box::new(valid_reply)),
+                },
+            )
+            .await;
+
+        assert!(
+            !actor.peer(id).unwrap().paused,
+            "peer must not be paused when local clear removed anchor node for block+upgrade proof"
+        );
+        while let Ok(ev) = events.try_recv() {
+            assert!(
+                !matches!(ev, CoreEvent::VerificationError { .. }),
+                "concurrent local clear during combined block+upgrade verify must not emit VerificationError, got: {ev:?}"
+            );
+        }
+
+        // Actor must retry block 1 with updated proof requirements (`nodes > 0`).
+        let raw_retry = next_message(&mut remote, MSG_REQUEST).await;
+        let retry_req: Request = decode(raw_retry).unwrap();
+        assert_eq!(retry_req.block.unwrap().index, 1);
+        assert!(
+            retry_req.block.unwrap().nodes > 0,
+            "retry request must ask for the newly missing proof nodes"
+        );
+
+        // Delivering a genuinely incomplete combined block+upgrade proof (0 block nodes when
+        // retry_req asked for >0) MUST still emit VerificationError and pause the peer!
+        let mut forged_reply = writer
+            .proof_for(
+                &ProofRequest {
+                    block: Some(RequestBlock { index: 1, nodes: 0 }),
+                    upgrade: retry_req.upgrade,
+                    ..Default::default()
+                },
+                false,
+            )
+            .unwrap();
+        forged_reply.request = retry_req.id;
+        actor
+            .handle(
+                &reader,
+                Cmd::Wire {
+                    peer: id,
+                    msg: Wire::Data(Box::new(forged_reply)),
+                },
+            )
+            .await;
+        assert!(
+            actor.peer(id).unwrap().paused,
+            "peer sending incomplete combined block+upgrade proof must still be paused"
+        );
+        let mut saw_verify_err = false;
+        while let Ok(ev) = events.try_recv() {
+            if let CoreEvent::VerificationError { from, message } = ev {
+                assert_eq!(from, Some(peer_key));
+                assert!(!message.is_empty());
+                saw_verify_err = true;
+            }
+        }
+        assert!(
+            saw_verify_err,
+            "genuinely incomplete combined block+upgrade proof must still emit CoreEvent::VerificationError"
+        );
+
+        a.destroy();
+    }
+
+    #[tokio::test]
+    async fn concurrent_clear_during_hash_seek_recomputes_window_and_succeeds() {
+        // 4-block writer; reader starts synced at length 4 holding only block 2.
+        // Local storage has tree nodes {4, 6, 5, 1} (and root 3) so seeking byte 1 (inside
+        // block 0) initially yields Need { start: 0, end: 2 } and asks for a hash proof with
+        // `nodes = 1` (anchor node 1). Clearing block 2 before the reply arrives deletes
+        // node 1 -> MissingNode(1). On retry, the actor MUST recompute the seek window to
+        // [0, 4) (`nodes = 2`, anchor root 3) so the retry succeeds instead of looping on
+        // `nodes = 1` forever.
+        let (_wdir, writer) = writer_core(51, &[b"aaaa", b"bbbb", b"cccc", b"dddd"]).await;
+        let rdir = tempfile::tempdir().unwrap();
+        let rstore = crate::storage::Store::open(rdir.path()).unwrap();
+        let reader = Core::open(
+            &rstore,
+            crate::CoreOptions {
+                key: Some(*writer.key()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let p2 = writer
+            .proof_for(
+                &ProofRequest {
+                    block: Some(RequestBlock { index: 2, nodes: 2 }),
+                    upgrade: Some(RequestUpgrade {
+                        start: 0,
+                        length: 4,
+                    }),
+                    ..Default::default()
+                },
+                true,
+            )
+            .unwrap();
+        reader.verify(p2, None).await.unwrap();
+        assert!(reader.has(2) && !reader.has(0) && !reader.has(1));
+
+        // Initial local seek for byte 1 needs subtree [0, 2).
+        let init_need = {
+            let st = reader.state();
+            merkle::seek(&st.tree, reader.storage(), 1, 0).unwrap()
+        };
+        assert_eq!(init_need, Some(merkle::Seek::Need { start: 0, end: 2 }));
+
+        let mut events = reader.events();
+        let (mut actor, _rx) = test_actor(&reader);
+        let peer_key = [0xa4; 32];
+        let (id, a, mut remote) = add_peer(&mut actor, &reader, peer_key);
+        // Disable peer seek support so the reply is a hash-only seek proof (no `data.seek`).
+        actor.peer_mut(id).unwrap().remote_supports_seeks = false;
+        actor.handle(&reader, sync(id, 0, 4)).await;
+        actor
+            .handle(
+                &reader,
+                Cmd::Wire {
+                    peer: id,
+                    msg: Wire::Range(Range {
+                        drop: false,
+                        start: 0,
+                        length: 4,
+                    }),
+                },
+            )
+            .await;
+
+        let (reply_tx, mut reply_rx) = oneshot::channel();
+        actor
+            .handle(
+                &reader,
+                Cmd::Seek {
+                    bytes: 1,
+                    padding: 0,
+                    start: 0,
+                    end: 2,
+                    waiter: 30,
+                    reply: reply_tx,
+                },
+            )
+            .await;
+        assert!(
+            !actor.seeks.is_empty() && !actor.seeks[0].inflight.is_empty(),
+            "seek must have dispatched a request: seeks={:?}",
+            actor
+                .seeks
+                .iter()
+                .map(|s| (s.start, s.end, s.inflight.len()))
+                .collect::<Vec<_>>()
+        );
+
+        let raw1 = next_message(&mut remote, MSG_REQUEST).await;
+        let req1: Request = decode(raw1).unwrap();
+        assert_eq!(req1.hash.unwrap().nodes, 1);
+        assert!(req1.seek.is_none());
+
+        // Peer answers req1 honestly with the requested 1-node hash proof.
+        let mut answer1 = writer
+            .proof_for(
+                &ProofRequest {
+                    hash: req1.hash,
+                    ..Default::default()
+                },
+                false,
+            )
+            .unwrap();
+        answer1.request = req1.id;
+
+        // Concurrently, local clear(2, 3) deletes block 2 and sibling subtree node 1.
+        reader.clear(2, 3).await.unwrap();
+        assert!(
+            crate::merkle::NodeStore::node(reader.storage(), 1)
+                .unwrap()
+                .is_none(),
+            "clear(2, 3) must remove local verification node 1"
+        );
+
+        // Deliver the valid reply: hits MissingNode(1).
+        actor
+            .handle(
+                &reader,
+                Cmd::Wire {
+                    peer: id,
+                    msg: Wire::Data(Box::new(answer1)),
+                },
+            )
+            .await;
+
+        assert!(
+            !actor.peer(id).unwrap().paused,
+            "peer must not be paused when local clear removed hash-seek anchor node"
+        );
+        while let Ok(ev) = events.try_recv() {
+            assert!(
+                !matches!(ev, CoreEvent::VerificationError { .. }),
+                "concurrent local clear during hash-seek verify must not emit VerificationError, got: {ev:?}"
+            );
+        }
+
+        // Retry MUST have recomputed the seek window to [0, 4) -> `nodes == 2`, NOT looped on `nodes == 1`!
+        let raw2 = next_message(&mut remote, MSG_REQUEST).await;
+        let req2: Request = decode(raw2).unwrap();
+        assert_eq!(
+            req2.hash.unwrap().nodes,
+            2,
+            "retry after cleared seek anchor must recompute seek window and ask for depth 2"
+        );
+
+        // Answer req2 (and at most one follow-up sub-tree step if req2 randomly picked a
+        // block in [2, 4) before drilling into [0, 2)) and confirm the seek resolves cleanly!
+        let mut pending_req = req2;
+        for _ in 0..4 {
+            let mut answer = writer
+                .proof_for(
+                    &ProofRequest {
+                        hash: pending_req.hash,
+                        ..Default::default()
+                    },
+                    false,
+                )
+                .unwrap();
+            answer.request = pending_req.id;
+            actor
+                .handle(
+                    &reader,
+                    Cmd::Wire {
+                        peer: id,
+                        msg: Wire::Data(Box::new(answer)),
+                    },
+                )
+                .await;
+            if let Ok(res) = reply_rx.try_recv() {
+                assert!(res.unwrap(), "seek must resolve to found=true");
+                a.destroy();
+                return;
+            }
+            let raw_next = next_message(&mut remote, MSG_REQUEST).await;
+            pending_req = decode(raw_next).unwrap();
+        }
+        panic!("seek did not resolve within 4 hash proof steps");
+    }
+
+    #[tokio::test]
+    async fn concurrent_clear_during_hash_and_seek_verify_retries_while_forged_proof_emits() {
+        // 8-block writer; reader starts synced at length 8 holding only block 4.
+        // Local storage has node 3 (parent of [0..4)) as sibling of node 11 ([4..8)).
+        // Seeking byte 1 (inside block 0) needs subtree [0, 4) (`nodes = 2`, anchor node 3).
+        // With `remote_supports_seeks = true`, asking for block 2 or 3's hash produces a
+        // combined `hash` + `seek` reply (where `data.seek` replaces the sibling subtree
+        // containing block 0 inside node 3). Clearing block 4 before the reply arrives deletes
+        // node 3 -> MissingNode(3).
+        let (_wdir, writer) = writer_core(
+            52,
+            &[
+                b"b000", b"b001", b"b002", b"b003", b"b004", b"b005", b"b006", b"b007",
+            ],
+        )
+        .await;
+        let rdir = tempfile::tempdir().unwrap();
+        let rstore = crate::storage::Store::open(rdir.path()).unwrap();
+        let reader = Core::open(
+            &rstore,
+            crate::CoreOptions {
+                key: Some(*writer.key()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let p4 = writer
+            .proof_for(
+                &ProofRequest {
+                    block: Some(RequestBlock { index: 4, nodes: 3 }),
+                    upgrade: Some(RequestUpgrade {
+                        start: 0,
+                        length: 8,
+                    }),
+                    ..Default::default()
+                },
+                true,
+            )
+            .unwrap();
+        reader.verify(p4, None).await.unwrap();
+        assert!(reader.has(4) && !reader.has(0) && !reader.has(3));
+
+        let init_need = {
+            let st = reader.state();
+            merkle::seek(&st.tree, reader.storage(), 1, 0).unwrap()
+        };
+        assert_eq!(init_need, Some(merkle::Seek::Need { start: 0, end: 4 }));
+
+        let mut events = reader.events();
+        let (mut actor, _rx) = test_actor(&reader);
+        let peer_key = [0xa5; 32];
+        let (id, a, mut remote) = add_peer(&mut actor, &reader, peer_key);
+        actor.peer_mut(id).unwrap().remote_supports_seeks = true;
+        actor.handle(&reader, sync(id, 0, 8)).await;
+        // Advertise only block 3 in [0, 4) so the seek deterministically requests hash(index=6,
+        // nodes=2) + seek(bytes=1), which ALWAYS includes explicit `data.seek` (replacing
+        // sibling node 1 with seek nodes [0, 2]).
+        actor
+            .handle(
+                &reader,
+                Cmd::Wire {
+                    peer: id,
+                    msg: Wire::Range(Range {
+                        drop: false,
+                        start: 3,
+                        length: 1,
+                    }),
+                },
+            )
+            .await;
+
+        let (reply_tx, _reply_rx) = oneshot::channel();
+        actor
+            .handle(
+                &reader,
+                Cmd::Seek {
+                    bytes: 1,
+                    padding: 0,
+                    start: 0,
+                    end: 4,
+                    waiter: 31,
+                    reply: reply_tx,
+                },
+            )
+            .await;
+        assert!(
+            !actor.seeks.is_empty() && !actor.seeks[0].inflight.is_empty(),
+            "seek must have dispatched a request: seeks={:?}",
+            actor
+                .seeks
+                .iter()
+                .map(|s| (s.start, s.end, s.inflight.len()))
+                .collect::<Vec<_>>()
+        );
+
+        let raw1 = next_message(&mut remote, MSG_REQUEST).await;
+        let req1: Request = decode(raw1).unwrap();
+        assert_eq!(req1.hash, Some(RequestBlock { index: 6, nodes: 2 }));
+        assert_eq!(
+            req1.seek,
+            Some(RequestSeek {
+                bytes: 1,
+                padding: 0,
+            })
+        );
+
+        let mut valid_reply = writer
+            .proof_for(
+                &ProofRequest {
+                    hash: req1.hash,
+                    seek: req1.seek,
+                    ..Default::default()
+                },
+                false,
+            )
+            .unwrap();
+        valid_reply.request = req1.id;
+        assert!(
+            valid_reply
+                .seek
+                .as_ref()
+                .is_some_and(|s| !s.nodes.is_empty()),
+            "expected explicit non-empty seek proof in combined hash+seek reply"
+        );
+
+        // Concurrently clear block 4, deleting anchor node 3.
+        reader.clear(4, 5).await.unwrap();
+        assert!(
+            crate::merkle::NodeStore::node(reader.storage(), 3)
+                .unwrap()
+                .is_none(),
+            "clear(4, 5) must remove local verification node 3"
+        );
+
+        // Deliver valid combined hash+seek reply: hits MissingNode(3).
+        actor
+            .handle(
+                &reader,
+                Cmd::Wire {
+                    peer: id,
+                    msg: Wire::Data(Box::new(valid_reply)),
+                },
+            )
+            .await;
+
+        assert!(
+            !actor.peer(id).unwrap().paused,
+            "peer must not be paused when local clear removed anchor node for combined hash+seek proof"
+        );
+        while let Ok(ev) = events.try_recv() {
+            assert!(
+                !matches!(ev, CoreEvent::VerificationError { .. }),
+                "concurrent local clear during combined hash+seek verify must not emit VerificationError, got: {ev:?}"
+            );
+        }
+
+        // Retry MUST recompute the seek window to [0, 8) -> `nodes == 3`.
+        let raw2 = next_message(&mut remote, MSG_REQUEST).await;
+        let req2: Request = decode(raw2).unwrap();
+        assert_eq!(req2.hash, Some(RequestBlock { index: 6, nodes: 3 }));
+        assert!(req2.seek.is_some());
+
+        // Now deliver a genuinely incomplete combined hash+seek proof (only depth 2 when req2
+        // asked for depth 3): MUST still emit VerificationError and pause the peer!
+        let mut forged_reply = writer
+            .proof_for(
+                &ProofRequest {
+                    hash: Some(RequestBlock { index: 6, nodes: 2 }),
+                    seek: req2.seek,
+                    ..Default::default()
+                },
+                false,
+            )
+            .unwrap();
+        forged_reply.request = req2.id;
+        assert!(forged_reply.seek.is_some());
+        actor
+            .handle(
+                &reader,
+                Cmd::Wire {
+                    peer: id,
+                    msg: Wire::Data(Box::new(forged_reply)),
+                },
+            )
+            .await;
+
+        assert!(
+            actor.peer(id).unwrap().paused,
+            "peer sending incomplete combined hash+seek proof must still be paused"
+        );
+        let mut saw_verify_err = false;
+        while let Ok(ev) = events.try_recv() {
+            if let CoreEvent::VerificationError { from, message } = ev {
+                assert_eq!(from, Some(peer_key));
+                assert!(!message.is_empty());
+                saw_verify_err = true;
+            }
+        }
+        assert!(
+            saw_verify_err,
+            "genuinely incomplete combined hash+seek proof must still emit CoreEvent::VerificationError"
+        );
+
+        a.destroy();
+    }
+
+    #[tokio::test]
+    async fn pending_seek_beyond_local_length_survives_unrelated_clear_until_peer_upgrade() {
+        // Reader starts at non-zero length 2 (8 bytes total) with block 0 locally present.
+        // A pending `seek(13, true)` (into block 3, offset 1) is beyond local length 2.
+        // An unrelated local `clear(0, 1)` triggers `Cmd::Cleared` before the peer upgrades
+        // the tree to length 4: the pending seek MUST remain pending (NOT resolve with false/None)
+        // and then resolve once the peer's upgrade+seek reply arrives.
+        let (_wdir4, writer4) = writer_core(53, &[b"aaaa", b"bbbb", b"cccc", b"dddd"]).await;
+        let (_wdir2, writer2) = writer_core(53, &[b"aaaa", b"bbbb"]).await;
+        let rdir = tempfile::tempdir().unwrap();
+        let rstore = crate::storage::Store::open(rdir.path()).unwrap();
+        let reader = Core::open(
+            &rstore,
+            crate::CoreOptions {
+                key: Some(*writer4.key()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let init = writer2
+            .proof_for(
+                &ProofRequest {
+                    block: Some(RequestBlock { index: 0, nodes: 1 }),
+                    upgrade: Some(RequestUpgrade {
+                        start: 0,
+                        length: 2,
+                    }),
+                    ..Default::default()
+                },
+                true,
+            )
+            .unwrap();
+        reader.verify(init, None).await.unwrap();
+        assert_eq!(reader.length(), 2);
+        assert!(reader.has(0));
+
+        let (mut actor, _rx) = test_actor(&reader);
+        let (id, a, mut remote) = add_peer(&mut actor, &reader, [0xa6; 32]);
+        actor.peer_mut(id).unwrap().remote_supports_seeks = true;
+        // Peer initially matches reader at length 2.
+        actor
+            .handle(
+                &reader,
+                Cmd::Wire {
+                    peer: id,
+                    msg: Wire::Sync(Sync {
+                        fork: 0,
+                        length: 2,
+                        remote_length: 2,
+                        downloading: true,
+                        uploading: true,
+                        can_upgrade: true,
+                        has_manifest: true,
+                        allow_push: false,
+                    }),
+                },
+            )
+            .await;
+
+        // Register a pending seek for byte 13 (beyond current 8-byte tree, window = (2, 0)).
+        let (reply_tx, mut reply_rx) = oneshot::channel();
+        actor
+            .handle(
+                &reader,
+                Cmd::Seek {
+                    bytes: 13,
+                    padding: 0,
+                    start: 2,
+                    end: 0,
+                    waiter: 40,
+                    reply: reply_tx,
+                },
+            )
+            .await;
+        assert_eq!(actor.seeks.len(), 1);
+        assert!(reply_rx.try_recv().is_err());
+
+        // Perform an unrelated local clear(0, 1) and deliver Cmd::Cleared to the actor.
+        reader.clear(0, 1).await.unwrap();
+        actor
+            .handle(
+                &reader,
+                Cmd::Cleared {
+                    start: 0,
+                    length: 1,
+                },
+            )
+            .await;
+
+        // Pending seek beyond local length MUST NOT have been dropped or resolved with false!
+        assert_eq!(
+            actor.seeks.len(),
+            1,
+            "unrelated Cmd::Cleared must not drop a pending seek beyond local length"
+        );
+        assert!(
+            reply_rx.try_recv().is_err(),
+            "unrelated Cmd::Cleared must not finish a pending seek beyond local length with None"
+        );
+
+        // Now the peer announces length 4: actor sends upgrade+seek request; peer answers.
+        actor
+            .handle(
+                &reader,
+                Cmd::Wire {
+                    peer: id,
+                    msg: Wire::Sync(Sync {
+                        fork: 0,
+                        length: 4,
+                        remote_length: 2,
+                        downloading: true,
+                        uploading: true,
+                        can_upgrade: true,
+                        has_manifest: true,
+                        allow_push: false,
+                    }),
+                },
+            )
+            .await;
+
+        let raw_req = next_message(&mut remote, MSG_REQUEST).await;
+        let req: Request = decode(raw_req).unwrap();
+        assert_eq!(
+            req.upgrade,
+            Some(RequestUpgrade {
+                start: 2,
+                length: 2,
+            })
+        );
+        assert_eq!(
+            req.seek,
+            Some(RequestSeek {
+                bytes: 13,
+                padding: 0,
+            })
+        );
+
+        let mut answer = writer4
+            .proof_for(
+                &ProofRequest {
+                    upgrade: req.upgrade,
+                    seek: req.seek,
+                    ..Default::default()
+                },
+                false,
+            )
+            .unwrap();
+        answer.request = req.id;
+
+        actor
+            .handle(
+                &reader,
+                Cmd::Wire {
+                    peer: id,
+                    msg: Wire::Data(Box::new(answer)),
+                },
+            )
+            .await;
+
+        assert!(
+            reply_rx.try_recv().unwrap().unwrap(),
+            "seek must resolve to found=true after peer upgrade"
+        );
+        let st = reader.state();
+        assert_eq!(
+            merkle::seek(&st.tree, reader.storage(), 13, 0).unwrap(),
+            Some(merkle::Seek::Found(3, 1))
+        );
+
+        a.destroy();
+    }
+
+    #[tokio::test]
+    async fn transient_local_read_error_schedules_other_eligible_peer() {
+        // Two idle peers both have block 0. When the first peer's reply hits an injected
+        // transient local Merkle read error, that peer is paused without VerificationError,
+        // and the actor MUST immediately schedule the other eligible peer so the waiter
+        // completes with block 0 instead of stalling indefinitely.
+        let (_wdir, writer) = writer_core(54, &[b"b0", b"b1", b"b2", b"b3"]).await;
+        let rdir = tempfile::tempdir().unwrap();
+        let rstore = crate::storage::Store::open(rdir.path()).unwrap();
+        let reader = Core::open(
+            &rstore,
+            crate::CoreOptions {
+                key: Some(*writer.key()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let upgrade_proof = writer
+            .proof_for(
+                &ProofRequest {
+                    upgrade: Some(RequestUpgrade {
+                        start: 0,
+                        length: 4,
+                    }),
+                    ..Default::default()
+                },
+                true,
+            )
+            .unwrap();
+        reader.verify(upgrade_proof, None).await.unwrap();
+        assert_eq!(reader.length(), 4);
+
+        let mut events = reader.events();
+        let (mut actor, _rx) = test_actor(&reader);
+        let (p0, a0, mut r0) = add_peer(&mut actor, &reader, [0xa7; 32]);
+        let (p1, a1, mut r1) = add_peer(&mut actor, &reader, [0xa8; 32]);
+        for id in [p0, p1] {
+            actor.handle(&reader, sync(id, 0, 4)).await;
+        }
+        // Announce block 0 on p0 first so the initial request goes deterministically to p0
+        // without hotswapping to p1; then announce block 0 on p1 (p1 has no inflight request
+        // yet and is eligible once p0's request fails).
+        actor
+            .handle(
+                &reader,
+                Cmd::Wire {
+                    peer: p0,
+                    msg: Wire::Range(Range {
+                        drop: false,
+                        start: 0,
+                        length: 4,
+                    }),
+                },
+            )
+            .await;
+
+        let (reply0, mut rx0) = oneshot::channel();
+        actor.add_block(&reader, 0, 50, reply0);
+        let raw_p0 = next_message(&mut r0, MSG_REQUEST).await;
+        let req_p0: Request = decode(raw_p0).unwrap();
+        assert_eq!(req_p0.block.unwrap().index, 0);
+
+        // Now p1 becomes eligible for block 0 while p0's request is in flight.
+        // Prevent hotswap from immediately duplicating block 0 onto p1 before the error.
+        let b0 = actor.blocks.get_mut(&0).unwrap();
+        if let Some(h) = b0.hotswap.take() {
+            actor.hotswap_remove_at(h);
+        }
+        actor
+            .handle(
+                &reader,
+                Cmd::Wire {
+                    peer: p1,
+                    msg: Wire::Range(Range {
+                        drop: false,
+                        start: 0,
+                        length: 4,
+                    }),
+                },
+            )
+            .await;
+        assert_eq!(
+            actor.blocks.get(&0).unwrap().inflight,
+            vec![req_p0.id],
+            "only p0 should have block 0 in flight before the transient local error"
+        );
+
+        // Deliver an injected transient local Merkle read error for p0's reply.
+        let req_a = actor.on_request_roundtrip(&reader, req_p0.id).unwrap();
+        actor.after_verify(
+            &reader,
+            p0,
+            Some(req_p0.id),
+            Some(req_a),
+            Data::default(),
+            Err(CoreError::Merkle(merkle::MerkleError::Storage(
+                "transient local tree read error".into(),
+            ))),
+        );
+
+        assert!(
+            actor.peer(p0).unwrap().paused,
+            "p0 must be paused after a local storage error"
+        );
+        while let Ok(ev) = events.try_recv() {
+            assert!(
+                !matches!(ev, CoreEvent::VerificationError { .. }),
+                "local storage error must not emit VerificationError, got: {ev:?}"
+            );
+        }
+
+        // Block 0 MUST immediately be rescheduled onto the remaining unpaused peer p1.
+        let raw_p1 = next_message(&mut r1, MSG_REQUEST).await;
+        let req_p1: Request = decode(raw_p1).unwrap();
+        assert_eq!(req_p1.block.unwrap().index, 0);
+
+        // p1 serves block 0 and the waiter receives the block.
+        let mut answer = writer
+            .proof_for(
+                &ProofRequest {
+                    block: req_p1.block,
+                    ..Default::default()
+                },
+                false,
+            )
+            .unwrap();
+        answer.request = req_p1.id;
+        answer.block.as_mut().unwrap().value = Bytes::from_static(b"b0");
+        actor
+            .handle(
+                &reader,
+                Cmd::Wire {
+                    peer: p1,
+                    msg: Wire::Data(Box::new(answer)),
+                },
+            )
+            .await;
+
+        let got = rx0
+            .try_recv()
+            .expect("waiter must receive block 0 from p1")
+            .unwrap();
+        assert_eq!(got, Bytes::from_static(b"b0"));
+
+        a0.destroy();
+        a1.destroy();
+    }
+
+    #[tokio::test]
+    async fn out_of_tree_hash_request_penalizes_peer_as_invalid_request() {
+        let (_dir, core) = writer_core(55, &[b"b0", b"b1"]).await;
+        let mut events = core.events();
+        let (mut actor, _rx) = test_actor(&core);
+        let peer_key = [0x95; 32];
+        let (id, a, _remote) = add_peer(&mut actor, &core, peer_key);
+
+        // Tree has 2 blocks (head = 4, valid node indices < 4); node 6 is out of tree.
+        let req = Request {
+            id: 9,
+            fork: core.fork(),
+            hash: Some(RequestBlock { index: 6, nodes: 0 }),
+            ..Default::default()
+        };
+        let seq = actor.next_id();
+        actor
+            .peer_mut(id)
+            .unwrap()
+            .remote_requests
+            .insert(req.id, (seq, req.clone()));
+
+        let (tree_length, proof_result) = core.proof_for_with_length(
+            &ProofRequest {
+                hash: req.hash,
+                ..Default::default()
+            },
+            false,
+        );
+        assert!(
+            matches!(
+                proof_result,
+                Err(CoreError::Merkle(merkle::MerkleError::MissingNode(6)))
+            ),
+            "expected MissingNode(6) for out-of-tree hash request, got: {proof_result:?}"
+        );
+
+        actor.answer_request(&core, id, seq, &req, tree_length, proof_result.map(Some));
+
+        assert_eq!(
+            actor.peer(id).unwrap().invalid_requests,
+            1,
+            "out-of-tree hash request must increment invalid_requests"
+        );
+        let mut saw_invalid = false;
+        while let Ok(ev) = events.try_recv() {
+            if let CoreEvent::InvalidRequest { from, count, .. } = ev {
+                assert_eq!(from, Some(peer_key));
+                assert_eq!(count, 1);
+                saw_invalid = true;
+            }
+        }
+        assert!(
+            saw_invalid,
+            "out-of-tree hash request must emit CoreEvent::InvalidRequest"
+        );
+
+        a.destroy();
+    }
+
+    #[tokio::test]
+    async fn out_of_tree_hash_request_still_penalizes_after_concurrent_append() {
+        let (_dir, core) = writer_core(56, &[b"b0", b"b1"]).await;
+        let mut events = core.events();
+        let (mut actor, mut rx) = test_actor(&core);
+        let peer_key = [0x96; 32];
+        let (id, a, _remote) = add_peer(&mut actor, &core, peer_key);
+
+        // Tree has 2 blocks (head = 4). Node 4 is out of tree during proof generation.
+        let req = Request {
+            id: 10,
+            fork: core.fork(),
+            hash: Some(RequestBlock { index: 4, nodes: 0 }),
+            ..Default::default()
+        };
+        actor
+            .handle(
+                &core,
+                Cmd::Wire {
+                    peer: id,
+                    msg: Wire::Request(req),
+                },
+            )
+            .await;
+
+        let proof_cmd = loop {
+            let cmd = tokio::time::timeout(WAIT, rx.recv())
+                .await
+                .expect("proof timeout")
+                .expect("proof cmd");
+            if matches!(cmd, Cmd::Proof { .. }) {
+                break cmd;
+            }
+        };
+
+        // Append a third block before the actor classifies the proof failure: node 4 is now
+        // inside the new tree, but was out-of-tree when the proof was generated.
+        core.append(&[b"b2".as_slice()]).await.unwrap();
+
+        actor.handle(&core, proof_cmd).await;
+
+        assert_eq!(
+            actor.peer(id).unwrap().invalid_requests,
+            1,
+            "concurrent append before classification must not forgive out-of-tree hash request"
+        );
+        let mut saw_invalid = false;
+        while let Ok(ev) = events.try_recv() {
+            if let CoreEvent::InvalidRequest { from, count, .. } = ev {
+                assert_eq!(from, Some(peer_key));
+                assert_eq!(count, 1);
+                saw_invalid = true;
+            }
+        }
+        assert!(
+            saw_invalid,
+            "out-of-tree hash request must still emit CoreEvent::InvalidRequest after append"
+        );
+
+        a.destroy();
+    }
+
+    #[tokio::test]
+    async fn pending_seek_after_partial_upgrade_survives_longer_fork_reorg() {
+        // Writer starts with 2 blocks (8 bytes). A reader starts at length 1 (4 bytes),
+        // opens a seek for byte 13 (past length 2), receives a partial upgrade to length 2
+        // (leaving seek window `(start=2, end=0)`), and then adopts a longer 4-block fork
+        // via `apply_reorg`. `apply_reorg` must refresh the seek window before rescheduling
+        // so `request_seek` never underflows `end - start`, and the seek resolves cleanly.
+        let (_wdir, writer) = writer_core(57, &[b"aaaa", b"bbbb"]).await;
+        let rdir = tempfile::tempdir().unwrap();
+        let rstore = crate::storage::Store::open(rdir.path()).unwrap();
+        let reader = Core::open(
+            &rstore,
+            crate::CoreOptions {
+                key: Some(*writer.key()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let (mut actor, _rx) = test_actor(&reader);
+        let (id, a, mut remote) = add_peer(&mut actor, &reader, [0x97; 32]);
+        actor.peer_mut(id).unwrap().remote_supports_seeks = true;
+
+        // Register a pending seek for byte 13 (beyond length 2).
+        let (reply_tx, mut reply_rx) = oneshot::channel();
+        actor
+            .handle(
+                &reader,
+                Cmd::Seek {
+                    bytes: 13,
+                    padding: 0,
+                    start: 0,
+                    end: 0,
+                    waiter: 57,
+                    reply: reply_tx,
+                },
+            )
+            .await;
+
+        // Peer announces fork 0 length 2: actor sends an upgrade+seek request; peer answers.
+        // Seek is still beyond byte_length (8), so `update_seeks` keeps the seek with
+        // refreshed window `(start=2, end=0)`.
+        actor
+            .handle(
+                &reader,
+                Cmd::Wire {
+                    peer: id,
+                    msg: Wire::Sync(Sync {
+                        fork: 0,
+                        length: 2,
+                        remote_length: 0,
+                        downloading: true,
+                        uploading: true,
+                        can_upgrade: true,
+                        has_manifest: true,
+                        allow_push: false,
+                    }),
+                },
+            )
+            .await;
+        let raw_req = next_message(&mut remote, MSG_REQUEST).await;
+        let req2: Request = decode(raw_req).unwrap();
+        let mut upgrade2 = writer
+            .proof_for(
+                &ProofRequest {
+                    upgrade: req2.upgrade,
+                    seek: req2.seek,
+                    ..Default::default()
+                },
+                req2.manifest,
+            )
+            .unwrap();
+        upgrade2.request = req2.id;
+        actor
+            .handle(
+                &reader,
+                Cmd::Wire {
+                    peer: id,
+                    msg: Wire::Data(Box::new(upgrade2)),
+                },
+            )
+            .await;
+        assert_eq!(reader.length(), 2);
+        assert_eq!(actor.seeks.len(), 1);
+        assert_eq!((actor.seeks[0].start, actor.seeks[0].end), (2, 0));
+
+        // Writer forks to fork 1 with 4 blocks (16 bytes, covering byte 13 in block 3).
+        writer.truncate(1, Some(1)).await.unwrap();
+        writer
+            .append(&[b"cccc".as_slice(), b"dddd".as_slice(), b"eeee".as_slice()])
+            .await
+            .unwrap();
+        assert_eq!((writer.fork(), writer.length()), (1, 4));
+
+        // Peer announces fork 1 length 4 and drives the reorg to completion without running
+        // any queued Cmd::Truncated first.
+        actor
+            .handle(
+                &reader,
+                Cmd::Wire {
+                    peer: id,
+                    msg: Wire::Sync(Sync {
+                        fork: 1,
+                        length: 4,
+                        remote_length: 2,
+                        downloading: true,
+                        uploading: true,
+                        can_upgrade: true,
+                        has_manifest: true,
+                        allow_push: false,
+                    }),
+                },
+            )
+            .await;
+        actor
+            .handle(
+                &reader,
+                Cmd::Wire {
+                    peer: id,
+                    msg: Wire::Range(Range {
+                        drop: false,
+                        start: 0,
+                        length: 4,
+                    }),
+                },
+            )
+            .await;
+
+        let mut steps = 0;
+        while reply_rx.try_recv().is_err() {
+            steps += 1;
+            assert!(steps <= 16, "reorg + seek did not resolve within 16 steps");
+            let raw = next_message(&mut remote, MSG_REQUEST).await;
+            let req: Request = decode(raw).unwrap();
+            let mut answer = writer
+                .proof_for(
+                    &ProofRequest {
+                        block: req.block,
+                        hash: req.hash,
+                        seek: req.seek,
+                        upgrade: req.upgrade,
+                    },
+                    req.manifest,
+                )
+                .unwrap();
+            answer.request = req.id;
+            actor
+                .handle(
+                    &reader,
+                    Cmd::Wire {
+                        peer: id,
+                        msg: Wire::Data(Box::new(answer)),
+                    },
+                )
+                .await;
+        }
+
+        assert_eq!((reader.fork(), reader.length()), (1, 4));
+        a.destroy();
+    }
+
+    #[tokio::test]
+    async fn queued_seek_with_stale_window_after_upgrade_still_resolves() {
+        // Caller captured stale window `(start=2, end=0)` while reader was at length 2,
+        // before the actor committed an upgrade to length 4. When `Cmd::Seek` is registered
+        // after the upgrade, the actor must recompute the window from the current tree so
+        // `request_seek` sends a hash/seek request and the waiter resolves.
+        let (_wdir, writer) = writer_core(58, &[b"aaaa", b"bbbb", b"cccc", b"dddd"]).await;
+        let rdir = tempfile::tempdir().unwrap();
+        let rstore = crate::storage::Store::open(rdir.path()).unwrap();
+        let reader = Core::open(
+            &rstore,
+            crate::CoreOptions {
+                key: Some(*writer.key()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let upgrade4 = writer
+            .proof_for(
+                &ProofRequest {
+                    upgrade: Some(RequestUpgrade {
+                        start: 0,
+                        length: 4,
+                    }),
+                    ..Default::default()
+                },
+                true,
+            )
+            .unwrap();
+        reader.verify(upgrade4, None).await.unwrap();
+        assert_eq!(reader.length(), 4);
+
+        let (mut actor, _rx) = test_actor(&reader);
+        let (id, a, mut remote) = add_peer(&mut actor, &reader, [0x98; 32]);
+        actor.peer_mut(id).unwrap().remote_supports_seeks = true;
+        actor
+            .handle(
+                &reader,
+                Cmd::Wire {
+                    peer: id,
+                    msg: Wire::Sync(Sync {
+                        fork: 0,
+                        length: 4,
+                        remote_length: 4,
+                        downloading: true,
+                        uploading: true,
+                        can_upgrade: true,
+                        has_manifest: true,
+                        allow_push: false,
+                    }),
+                },
+            )
+            .await;
+        actor
+            .handle(
+                &reader,
+                Cmd::Wire {
+                    peer: id,
+                    msg: Wire::Range(Range {
+                        drop: false,
+                        start: 0,
+                        length: 4,
+                    }),
+                },
+            )
+            .await;
+
+        // Register Cmd::Seek carrying the stale pre-upgrade window `(2, 0)` for byte 13.
+        let (reply_tx, mut reply_rx) = oneshot::channel();
+        actor
+            .handle(
+                &reader,
+                Cmd::Seek {
+                    bytes: 13,
+                    padding: 0,
+                    start: 2,
+                    end: 0,
+                    waiter: 58,
+                    reply: reply_tx,
+                },
+            )
+            .await;
+
+        let raw = tokio::time::timeout(
+            Duration::from_millis(500),
+            next_message(&mut remote, MSG_REQUEST),
+        )
+        .await
+        .expect("actor must send a seek/hash request instead of stalling on stale window");
+        let req: Request = decode(raw).unwrap();
+        let mut answer = writer
+            .proof_for(
+                &ProofRequest {
+                    block: req.block,
+                    hash: req.hash,
+                    seek: req.seek,
+                    upgrade: req.upgrade,
+                },
+                req.manifest,
+            )
+            .unwrap();
+        answer.request = req.id;
+        actor
+            .handle(
+                &reader,
+                Cmd::Wire {
+                    peer: id,
+                    msg: Wire::Data(Box::new(answer)),
+                },
+            )
+            .await;
+
+        assert!(
+            reply_rx.try_recv().unwrap().unwrap(),
+            "stale-window seek must resolve cleanly after actor recomputes window"
+        );
+        a.destroy();
+    }
+
+    #[tokio::test]
+    async fn peer_stats_never_lists_peer_disconnected_before_opened_handled() {
+        let (_dir, core) = writer_core(59, &[b"block"]).await;
+        let replicator = core.replicator();
+        let peer_key = [0x99; 32];
+        let ((ar, aw), (br, bw)) = protomux::memory::duplex(16);
+        let info_a = protomux::StreamInfo {
+            is_initiator: true,
+            handshake_hash: Some([14; 64]),
+            remote_public_key: Some(peer_key),
+        };
+        let info_b = protomux::StreamInfo {
+            is_initiator: false,
+            handshake_hash: Some([14; 64]),
+            remote_public_key: Some([0x9a; 32]),
+        };
+        let a = Mux::new(ar, aw, info_a);
+        let b = Mux::new(br, bw, info_b);
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut actor = Actor::new(
+            Arc::downgrade(&core.inner),
+            *core.discovery_key(),
+            tx,
+            Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        );
+        let rep = Replicator {
+            tx: actor.tx.clone(),
+            dk: *core.discovery_key(),
+            finding: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            shared: replicator.shared.clone(),
+            board: actor.board.clone(),
+        };
+
+        assert!(actor.make_peer(&core, &a));
+        let remote_hs = encode(&Handshake {
+            seeks: true,
+            capability: crypto::replicate_capability(false, core.key(), &[14; 64]),
+        });
+        let remote = b
+            .open_channel(ChannelOptions {
+                id: Some(core.discovery_key()),
+                handshake: &remote_hs,
+                ..ChannelOptions::new(PROTOCOL)
+            })
+            .unwrap();
+
+        // Reader queues Opened, then disconnects and runs teardown BEFORE the actor handles Opened.
+        let opened = tokio::time::timeout(WAIT, rx.recv())
+            .await
+            .expect("opened timeout")
+            .expect("opened cmd");
+        assert!(matches!(opened, Cmd::Opened { peer: 0, .. }));
+
+        remote.close();
+        b.destroy();
+
+        let closed = tokio::time::timeout(WAIT, rx.recv())
+            .await
+            .expect("closed timeout")
+            .expect("closed cmd");
+        assert!(matches!(closed, Cmd::Closed { peer: 0, .. }));
+        assert!(rep.peer_stats().is_empty());
+
+        // Now actor processes the queued Opened before Closed: peer_stats MUST NOT resurrect the dead peer!
+        actor.handle(&core, opened).await;
+        assert!(
+            rep.peer_stats().is_empty(),
+            "peer disconnected before Opened was handled must never appear in peer_stats"
+        );
+
+        actor.handle(&core, closed).await;
+        assert!(rep.peer_stats().is_empty());
         a.destroy();
     }
 }

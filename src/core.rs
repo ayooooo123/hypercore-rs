@@ -6,8 +6,8 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 use std::time::Duration;
 
+use crate::messages::{Data, Manifest, Node, RequestUpgrade};
 use compact_encoding::Bytes;
-use compact_encoding::hypercore::{Data, Manifest, Node, RequestUpgrade};
 use tokio::sync::{broadcast, watch};
 
 use crate::bitfield::Bitfield;
@@ -62,6 +62,37 @@ impl fmt::Display for CoreError {
             Self::Recovering => f.write_str("Core is recovering; recovery mode is not supported"),
             Self::Closed => f.write_str("SESSION_CLOSED"),
         }
+    }
+}
+
+impl CoreError {
+    /// Whether this error originated from local storage I/O or closure rather than invalid
+    /// data or requests from a remote peer.
+    pub(crate) fn is_local_storage_error(&self) -> bool {
+        matches!(
+            self,
+            Self::Storage(_) | Self::Merkle(MerkleError::Storage(_)) | Self::Closed
+        )
+    }
+
+    /// Whether a proof-generation failure reflects local unavailability (e.g. a concurrent
+    /// `clear()` removing a block/node, or a local storage error) rather than a malformed
+    /// peer request. Out-of-tree `MissingNode` or hash indices remain invalid peer requests.
+    pub(crate) fn is_locally_unavailable_for_proof(
+        &self,
+        tree_length: u64,
+        hash_index: Option<u64>,
+    ) -> bool {
+        let head = tree_length.saturating_mul(2);
+        let in_tree = |idx: u64| idx < head && crate::flat_tree::right_span(idx) < head;
+        self.is_local_storage_error()
+            || match self {
+                Self::NotFound => true,
+                Self::Merkle(MerkleError::MissingNode(idx)) => {
+                    in_tree(*idx) && hash_index.is_none_or(in_tree)
+                }
+                _ => false,
+            }
     }
 }
 
@@ -141,7 +172,7 @@ impl<T> Drop for AbortOnDrop<T> {
 }
 
 impl NodeStore for CoreStorage {
-    fn node(&self, index: u64) -> merkle::Result<Option<compact_encoding::hypercore::Node>> {
+    fn node(&self, index: u64) -> merkle::Result<Option<crate::messages::Node>> {
         self.get_tree_node(index)
             .map_err(|e| MerkleError::Storage(e.to_string()))
     }
@@ -1412,6 +1443,16 @@ impl Core {
         self.replicator().pending_requests().await
     }
 
+    /// Each replicating peer with its requests in flight and data in processing (JS
+    /// `core.peers`: `inflight`, `dataProcessing`). Never waits on the replicator.
+    pub fn peer_stats(&self) -> Vec<crate::replicator::PeerStats> {
+        self.inner
+            .replicator
+            .get()
+            .map(|replicator| replicator.peer_stats())
+            .unwrap_or_default()
+    }
+
     /// Wire requests outstanding across this core's peers (JS `sum(peer.inflight)`).
     pub async fn inflight_requests(&self) -> usize {
         match self.inner.replicator.get() {
@@ -1508,8 +1549,13 @@ impl Core {
 
     // Replication
 
-    /// Generates the proof (with block value and manifest) answering `req`.
-    pub(crate) fn proof_for(&self, req: &ProofRequest, with_manifest: bool) -> Result<Data> {
+    /// Generates the proof (with block value and manifest) answering `req`, returning the
+    /// tree length snapshot used during proof generation alongside the result.
+    pub(crate) fn proof_for_with_length(
+        &self,
+        req: &ProofRequest,
+        with_manifest: bool,
+    ) -> (u64, Result<Data>) {
         let (tree, manifest) = {
             let st = self.state();
             (
@@ -1519,16 +1565,25 @@ impl Core {
                     .flatten(),
             )
         };
-        let mut data = merkle::proof(&tree, &self.inner.storage, req)?;
-        if let Some(b) = data.block.as_mut() {
-            b.value = self
-                .inner
-                .storage
-                .get_block(b.index)?
-                .ok_or(CoreError::NotFound)?;
-        }
-        data.manifest = manifest;
-        Ok(data)
+        let length = tree.length;
+        let proof = (|| {
+            let mut data = merkle::proof(&tree, &self.inner.storage, req)?;
+            if let Some(b) = data.block.as_mut() {
+                b.value = self
+                    .inner
+                    .storage
+                    .get_block(b.index)?
+                    .ok_or(CoreError::NotFound)?;
+            }
+            data.manifest = manifest;
+            Ok(data)
+        })();
+        (length, proof)
+    }
+
+    /// Generates the proof (with block value and manifest) answering `req`.
+    pub(crate) fn proof_for(&self, req: &ProofRequest, with_manifest: bool) -> Result<Data> {
+        self.proof_for_with_length(req, with_manifest).1
     }
 
     /// `core.verify`: checks a remote proof and stores what it carries.
@@ -2293,8 +2348,8 @@ mod feature_tests {
 
     #[tokio::test]
     async fn rebuildable_cache_loses_only_complete_unflushed_batches() {
+        use crate::messages::{RequestBlock, RequestUpgrade};
         use crate::storage::StoreOptions;
-        use compact_encoding::hypercore::{RequestBlock, RequestUpgrade};
         let values = (0..64)
             .map(|i| vec![i as u8; 512 * 1024])
             .collect::<Vec<_>>();
@@ -2472,7 +2527,7 @@ mod feature_tests {
 
     #[tokio::test]
     async fn shared_proofs_commit_each_node_once_without_trusting_a_failed_proof() {
-        use compact_encoding::hypercore::{RequestBlock, RequestUpgrade};
+        use crate::messages::{RequestBlock, RequestUpgrade};
         let dir = tempfile::tempdir().unwrap();
         let source = Store::open(&dir.path().join("source")).unwrap();
         let writer = Core::open(
@@ -2583,7 +2638,7 @@ mod feature_tests {
 
     #[tokio::test]
     async fn hostile_geometry_fails_at_once() {
-        use compact_encoding::hypercore::RequestBlock;
+        use crate::messages::RequestBlock;
         let dir = tempfile::tempdir().unwrap();
         let source = Store::open(&dir.path().join("source")).unwrap();
         let writer = writer_core(&source, 30);
@@ -2649,7 +2704,7 @@ mod feature_tests {
 
     #[tokio::test]
     async fn block_shorter_than_padding_reads_empty() {
-        use compact_encoding::hypercore::RequestBlock;
+        use crate::messages::RequestBlock;
         let dir = tempfile::tempdir().unwrap();
         let source = Store::open(&dir.path().join("source")).unwrap();
         let writer = writer_core(&source, 32);
@@ -2685,7 +2740,7 @@ mod feature_tests {
 
     #[tokio::test]
     async fn replayed_honest_block_and_upgrade_proof_does_not_freeze() {
-        use compact_encoding::hypercore::RequestBlock;
+        use crate::messages::RequestBlock;
         let dir = tempfile::tempdir().unwrap();
         let source = Store::open(&dir.path().join("source")).unwrap();
         let writer = writer_core(&source, 33);
@@ -2780,7 +2835,7 @@ mod feature_tests {
 
     #[tokio::test]
     async fn append_dropped_at_its_first_await_still_commits_memory() {
-        use compact_encoding::hypercore::RequestBlock;
+        use crate::messages::RequestBlock;
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("writer");
         let store = Store::open(&path).unwrap();
@@ -2854,7 +2909,7 @@ mod feature_tests {
 
     #[tokio::test]
     async fn verify_blocks_commits_a_proof_without_a_block() {
-        use compact_encoding::hypercore::RequestBlock;
+        use crate::messages::RequestBlock;
         let dir = tempfile::tempdir().unwrap();
         let source = Store::open(&dir.path().join("source")).unwrap();
         let writer = writer_core(&source, 37);

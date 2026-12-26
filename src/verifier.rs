@@ -4,8 +4,8 @@
 
 use std::collections::HashMap;
 
-use compact_encoding::hypercore::Data;
-use compact_encoding::hypercore::{
+use crate::messages::Data;
+use crate::messages::{
     DataUpgrade, HashAlgo, Manifest, MultiSignatureV0, MultiSignatureV1, MultisigInput, Node,
     Prologue, SignatureAlgo, Signer,
 };
@@ -300,7 +300,7 @@ fn assemble(inputs: &[PartialSignature]) -> Bytes {
 }
 
 fn assemble_v0(inputs: &[PartialSignature]) -> Bytes {
-    use compact_encoding::hypercore::{MultisigInputV0, PatchV0};
+    use crate::messages::{MultisigInputV0, PatchV0};
     let mut patch: Vec<Node> = vec![];
     let proofs = inputs
         .iter()
