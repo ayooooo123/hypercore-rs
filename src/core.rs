@@ -192,6 +192,8 @@ impl NodeStore for CoreStorage {
 #[derive(Clone)]
 pub struct CoreOptions {
     pub key: Option<[u8; 32]>,
+    /// Signs for this core. A new core stores it; for a stored core it is only used while
+    /// this `Core` is open and never saved. `open_by_discovery_key` ignores it.
     pub key_pair: Option<KeyPair>,
     pub manifest: Option<Manifest>,
     pub encryption_key: Option<[u8; 32]>,
@@ -423,6 +425,9 @@ pub(crate) struct State {
     pub verifier: Option<Verifier>,
     pub encryption: Option<BlockEncryption>,
     encryption_key: Option<([u8; 32], EncryptionOptions)>,
+    /// The pair passed to `Core::open` (npm `session.keyPair`). It stays out of `header`,
+    /// because every auth write saves the header's pair.
+    key_pair: Option<KeyPair>,
 }
 
 impl State {
@@ -445,6 +450,11 @@ impl State {
 
     pub fn compat(&self) -> bool {
         self.verifier.as_ref().is_some_and(|v| v.compat)
+    }
+
+    /// The pair that signs: the passed one, else the stored one, as in npm.
+    fn key_pair(&self) -> Option<KeyPair> {
+        self.key_pair.clone().or_else(|| self.header.key_pair())
     }
 
     /// JS `updateContigBatch`: the contiguous hint after `[start, start+len)` changed.
@@ -575,6 +585,11 @@ impl Core {
     /// on one key are two writers with separate locks and trees, and they corrupt the log.
     /// corestore-rs dedupes opens by discovery key, as npm corestore does.
     pub fn open(store: &Store, opts: CoreOptions) -> Result<Core> {
+        if let Some(kp) = &opts.key_pair
+            && !kp.is_consistent()
+        {
+            return Err(CoreError::BadArgument("inconsistent key pair".into()));
+        }
         let manifest = opts.manifest.clone().or_else(|| {
             opts.key_pair.as_ref().map(|kp| {
                 let mut manifest = verifier::default_signer_manifest(kp.public_key);
@@ -594,19 +609,11 @@ impl Core {
         let discovery_key = crypto::discovery_key(&key);
         let (storage, header) = match store.resume_core(&discovery_key)? {
             Some(storage) => {
-                let mut header = Header::load(&storage)?.ok_or(CoreError::NotFound)?;
+                let header = Header::load(&storage)?.ok_or(CoreError::NotFound)?;
                 if header.key != key {
                     return Err(CoreError::BadArgument(
                         "stored core has a different key".into(),
                     ));
-                }
-                if header.secret_key.is_none()
-                    && let Some(pair) = &opts.key_pair
-                {
-                    header.secret_key = Some(pair.secret_key);
-                    let mut tx = storage.write();
-                    header.write_auth(&mut tx);
-                    storage.flush(tx)?;
                 }
                 (storage, header)
             }
@@ -634,7 +641,8 @@ impl Core {
                 (storage, header)
             }
         };
-        Self::from_header(store.clone(), storage, header, &opts)
+        let key_pair = opts.key_pair.clone();
+        Self::from_header(store.clone(), storage, header, key_pair, &opts)
     }
 
     /// Opens a stored core knowing only its discovery key (a remote asked for it).
@@ -647,13 +655,14 @@ impl Core {
             .resume_core(discovery_key)?
             .ok_or(CoreError::NotFound)?;
         let header = Header::load(&storage)?.ok_or(CoreError::NotFound)?;
-        Self::from_header(store.clone(), storage, header, &opts)
+        Self::from_header(store.clone(), storage, header, None, &opts)
     }
 
     fn from_header(
         store: Store,
         storage: CoreStorage,
         header: Header,
+        key_pair: Option<KeyPair>,
         opts: &CoreOptions,
     ) -> Result<Core> {
         let roots = merkle::roots_at(&storage, header.length)?;
@@ -673,6 +682,7 @@ impl Core {
             verifier: None,
             encryption: None,
             encryption_key: opts.encryption_key.map(|k| (k, opts.encryption)),
+            key_pair,
             header,
         };
         match state.header.manifest.clone() {
@@ -841,7 +851,10 @@ impl Core {
 
     pub fn writable(&self) -> bool {
         let st = self.state();
-        !self.inner.store.read_only() && st.header.secret_key.is_some() && st.verifier.is_some()
+        !self.is_closed()
+            && !self.inner.store.read_only()
+            && (st.key_pair.is_some() || st.header.secret_key.is_some())
+            && st.verifier.is_some()
     }
 
     pub fn manifest(&self) -> Option<Manifest> {
@@ -1147,7 +1160,7 @@ impl Core {
         self.ensure_open()?;
         let (batch, sb, start, end, contig, stamp) = {
             let st = self.state();
-            let kp = st.header.key_pair();
+            let kp = st.key_pair();
             let verifier = st.verifier.as_ref().ok_or(CoreError::NotWritable)?;
             if st.header.frozen {
                 return Err(CoreError::Conflict);
@@ -1241,9 +1254,10 @@ impl Core {
     /// Truncates to `length`, moving to `fork` (default: current fork + 1).
     pub async fn truncate(&self, length: u64, fork: Option<u64>) -> Result<()> {
         let w = self.inner.write.clone().lock_owned().await;
+        self.ensure_open()?;
         let (batch, sb, old, stamp) = {
             let st = self.state();
-            let kp = st.header.key_pair().ok_or(CoreError::NotWritable)?;
+            let kp = st.key_pair().ok_or(CoreError::NotWritable)?;
             let verifier = st.verifier.as_ref().ok_or(CoreError::NotWritable)?;
             if let Some(p) = &st.tree.prologue
                 && length < p.length
@@ -1310,15 +1324,18 @@ impl Core {
                     batch.length.min(st.header.remote_contiguous_length);
             }
             st.set_bits(start, old_length.max(start), false);
+            // Cancel requests that predate the new head before the head becomes visible: a
+            // reader that wakes on the new head must not be cancelled by the truncation it
+            // just observed.
+            if let Some(r) = self.inner.replicator.get() {
+                r.on_truncate(start, old_length.saturating_sub(start));
+            }
             self.publish(&st);
         }
         self.emit(CoreEvent::Truncate {
             fork: batch.fork,
             length: batch.length,
         });
-        if let Some(r) = self.inner.replicator.get() {
-            r.on_truncate(start, old_length.saturating_sub(start));
-        }
         self.flush_hooks();
     }
 
@@ -2930,5 +2947,143 @@ mod feature_tests {
         let results = reader.verify_blocks(&[proof], None).await;
         assert!(matches!(results[0], Ok(Some(false))));
         assert!(reader.storage().get_tree_node(1).unwrap().is_some());
+    }
+
+    /// Two muxes over an in-memory link that look like one secret-stream session.
+    fn link_muxes() -> (protomux::Mux, protomux::Mux) {
+        let ((ar, aw), (br, bw)) = protomux::memory::duplex(64);
+        let hh = Some([7u8; 64]);
+        (
+            protomux::Mux::new(
+                ar,
+                aw,
+                protomux::StreamInfo {
+                    is_initiator: true,
+                    handshake_hash: hh,
+                    remote_public_key: None,
+                },
+            ),
+            protomux::Mux::new(
+                br,
+                bw,
+                protomux::StreamInfo {
+                    is_initiator: false,
+                    handshake_hash: hh,
+                    remote_public_key: None,
+                },
+            ),
+        )
+    }
+
+    /// The truncation that creates a fork must not cancel a read that belongs to the new
+    /// fork. A reader that wakes on the new head and reads a new-fork block at once must find
+    /// it, while a request that predates the new head must still cancel. The replicator has to
+    /// be told about the truncation before the new head is published, or a read that races the
+    /// head is cancelled by the truncation it just observed.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_new_fork_read_is_not_cancelled_by_the_truncation_that_created_the_fork() {
+        use std::pin::Pin;
+        use std::task::{Context, Wake, Waker};
+
+        let da = tempfile::tempdir().unwrap();
+        let db = tempfile::tempdir().unwrap();
+        let sa = Store::open(da.path()).unwrap();
+        let sb = Store::open(db.path()).unwrap();
+        let a = writer_core(&sa, 9);
+        let blocks: Vec<Vec<u8>> = (0..40u8).map(|i| vec![i; 3000]).collect();
+        a.append(&blocks.iter().map(Vec::as_slice).collect::<Vec<_>>())
+            .await
+            .unwrap();
+        let b = reader_core(&sb, *a.key());
+        let _session = b.session(true);
+
+        // Replicate once so the reader learns the length, then detach: the fork must arrive in
+        // one reorg, so the new head is the first head change the waker sees.
+        let (ma, mb) = link_muxes();
+        a.replicate(&ma);
+        b.replicate(&mb);
+        assert!(
+            tokio::time::timeout(Duration::from_secs(10), b.update(None))
+                .await
+                .unwrap()
+                .unwrap()
+        );
+        assert_eq!(b.length(), 40);
+        ma.destroy();
+        mb.destroy();
+
+        // A request that predates the fork and stays pending: no peer is attached.
+        let old = {
+            let b = b.clone();
+            tokio::spawn(async move { b.get(35, GetOptions::default()).await })
+        };
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        a.truncate(30, None).await.unwrap();
+        a.append(&[b"fork".as_slice(), b"second".as_slice()])
+            .await
+            .unwrap();
+        assert_eq!(a.length(), 32);
+
+        // A read that is registered the instant the new head is published.
+        type Read = Pin<Box<dyn Future<Output = Result<Bytes, CoreError>> + Send>>;
+        struct OnHead {
+            rep: Replicator,
+            fired: AtomicBool,
+            fut: Mutex<Option<Read>>,
+        }
+        impl Wake for OnHead {
+            fn wake(self: Arc<Self>) {
+                self.wake_by_ref();
+            }
+            fn wake_by_ref(self: &Arc<Self>) {
+                if self.fired.swap(true, Ordering::SeqCst) {
+                    return;
+                }
+                let fut = self.rep.request_block(30, false);
+                *self.fut.lock().unwrap() = Some(Box::pin(fut));
+            }
+        }
+        let on_head = Arc::new(OnHead {
+            rep: b.replicator().clone(),
+            fired: AtomicBool::new(false),
+            fut: Mutex::new(None),
+        });
+        let waker = Waker::from(on_head.clone());
+        let mut head = b.subscribe();
+        let mut changed = std::pin::pin!(head.changed());
+        let mut cx = Context::from_waker(&waker);
+        assert!(changed.as_mut().poll(&mut cx).is_pending());
+
+        // Attach again: the reorg publishes the new head, which fires the waker.
+        let (ma, mb) = link_muxes();
+        a.replicate(&ma);
+        b.replicate(&mb);
+
+        let read = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let taken = on_head.fut.lock().unwrap().take();
+                if let Some(f) = taken {
+                    return f.await;
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("the new head fires the read");
+        assert!(
+            read.is_ok(),
+            "a new-fork read must not be cancelled by the truncation: {read:?}"
+        );
+        assert_eq!(read.unwrap().as_ref(), b"fork");
+
+        let old = tokio::time::timeout(Duration::from_secs(10), old)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(old, Err(CoreError::SnapshotNotAvailable)),
+            "a request that predates the new head still cancels: {old:?}"
+        );
     }
 }

@@ -199,6 +199,19 @@ impl KeyPair {
         Self::from_seed(&rand::random())
     }
 
+    /// True when the pair is self-consistent: the seed derives `public_key`,
+    /// and the secret key's public suffix is that same key. `from_seed` always
+    /// builds such a pair; a pair assembled by hand can disagree, and signing
+    /// with it would produce a signature no verifier accepts, so `Core::open`
+    /// rejects one before it can write.
+    pub fn is_consistent(&self) -> bool {
+        let Ok(seed) = <[u8; 32]>::try_from(&self.secret_key[..32]) else {
+            return false;
+        };
+        let derived = SigningKey::from_bytes(&seed).verifying_key().to_bytes();
+        self.public_key == derived && self.secret_key[32..] == derived
+    }
+
     pub fn sign(&self, message: &[u8]) -> [u8; 64] {
         let seed: [u8; 32] = self.secret_key[..32].try_into().expect("seed");
         SigningKey::from_bytes(&seed).sign(message).to_bytes()
