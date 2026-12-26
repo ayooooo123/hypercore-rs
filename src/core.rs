@@ -3051,7 +3051,7 @@ mod feature_tests {
         });
         let waker = Waker::from(on_head.clone());
         let mut head = b.subscribe();
-        let mut changed = Box::pin(head.changed());
+        let mut changed = std::pin::pin!(head.changed());
         let mut cx = Context::from_waker(&waker);
         assert!(changed.as_mut().poll(&mut cx).is_pending());
 
