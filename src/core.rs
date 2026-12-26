@@ -1324,15 +1324,18 @@ impl Core {
                     batch.length.min(st.header.remote_contiguous_length);
             }
             st.set_bits(start, old_length.max(start), false);
+            // Cancel requests that predate the new head before the head becomes visible: a
+            // reader that wakes on the new head must not be cancelled by the truncation it
+            // just observed.
+            if let Some(r) = self.inner.replicator.get() {
+                r.on_truncate(start, old_length.saturating_sub(start));
+            }
             self.publish(&st);
         }
         self.emit(CoreEvent::Truncate {
             fork: batch.fork,
             length: batch.length,
         });
-        if let Some(r) = self.inner.replicator.get() {
-            r.on_truncate(start, old_length.saturating_sub(start));
-        }
         self.flush_hooks();
     }
 
@@ -2944,5 +2947,143 @@ mod feature_tests {
         let results = reader.verify_blocks(&[proof], None).await;
         assert!(matches!(results[0], Ok(Some(false))));
         assert!(reader.storage().get_tree_node(1).unwrap().is_some());
+    }
+
+    /// Two muxes over an in-memory link that look like one secret-stream session.
+    fn link_muxes() -> (protomux::Mux, protomux::Mux) {
+        let ((ar, aw), (br, bw)) = protomux::memory::duplex(64);
+        let hh = Some([7u8; 64]);
+        (
+            protomux::Mux::new(
+                ar,
+                aw,
+                protomux::StreamInfo {
+                    is_initiator: true,
+                    handshake_hash: hh,
+                    remote_public_key: None,
+                },
+            ),
+            protomux::Mux::new(
+                br,
+                bw,
+                protomux::StreamInfo {
+                    is_initiator: false,
+                    handshake_hash: hh,
+                    remote_public_key: None,
+                },
+            ),
+        )
+    }
+
+    /// The truncation that creates a fork must not cancel a read that belongs to the new
+    /// fork. A reader that wakes on the new head and reads a new-fork block at once must find
+    /// it, while a request that predates the new head must still cancel. The replicator has to
+    /// be told about the truncation before the new head is published, or a read that races the
+    /// head is cancelled by the truncation it just observed.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_new_fork_read_is_not_cancelled_by_the_truncation_that_created_the_fork() {
+        use std::pin::Pin;
+        use std::task::{Context, Wake, Waker};
+
+        let da = tempfile::tempdir().unwrap();
+        let db = tempfile::tempdir().unwrap();
+        let sa = Store::open(da.path()).unwrap();
+        let sb = Store::open(db.path()).unwrap();
+        let a = writer_core(&sa, 9);
+        let blocks: Vec<Vec<u8>> = (0..40u8).map(|i| vec![i; 3000]).collect();
+        a.append(&blocks.iter().map(Vec::as_slice).collect::<Vec<_>>())
+            .await
+            .unwrap();
+        let b = reader_core(&sb, *a.key());
+        let _session = b.session(true);
+
+        // Replicate once so the reader learns the length, then detach: the fork must arrive in
+        // one reorg, so the new head is the first head change the waker sees.
+        let (ma, mb) = link_muxes();
+        a.replicate(&ma);
+        b.replicate(&mb);
+        assert!(
+            tokio::time::timeout(Duration::from_secs(10), b.update(None))
+                .await
+                .unwrap()
+                .unwrap()
+        );
+        assert_eq!(b.length(), 40);
+        ma.destroy();
+        mb.destroy();
+
+        // A request that predates the fork and stays pending: no peer is attached.
+        let old = {
+            let b = b.clone();
+            tokio::spawn(async move { b.get(35, GetOptions::default()).await })
+        };
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        a.truncate(30, None).await.unwrap();
+        a.append(&[b"fork".as_slice(), b"second".as_slice()])
+            .await
+            .unwrap();
+        assert_eq!(a.length(), 32);
+
+        // A read that is registered the instant the new head is published.
+        type Read = Pin<Box<dyn Future<Output = Result<Bytes, CoreError>> + Send>>;
+        struct OnHead {
+            rep: Replicator,
+            fired: AtomicBool,
+            fut: Mutex<Option<Read>>,
+        }
+        impl Wake for OnHead {
+            fn wake(self: Arc<Self>) {
+                self.wake_by_ref();
+            }
+            fn wake_by_ref(self: &Arc<Self>) {
+                if self.fired.swap(true, Ordering::SeqCst) {
+                    return;
+                }
+                let fut = self.rep.request_block(30, false);
+                *self.fut.lock().unwrap() = Some(Box::pin(fut));
+            }
+        }
+        let on_head = Arc::new(OnHead {
+            rep: b.replicator().clone(),
+            fired: AtomicBool::new(false),
+            fut: Mutex::new(None),
+        });
+        let waker = Waker::from(on_head.clone());
+        let mut head = b.subscribe();
+        let mut changed = Box::pin(head.changed());
+        let mut cx = Context::from_waker(&waker);
+        assert!(changed.as_mut().poll(&mut cx).is_pending());
+
+        // Attach again: the reorg publishes the new head, which fires the waker.
+        let (ma, mb) = link_muxes();
+        a.replicate(&ma);
+        b.replicate(&mb);
+
+        let read = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let taken = on_head.fut.lock().unwrap().take();
+                if let Some(f) = taken {
+                    return f.await;
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("the new head fires the read");
+        assert!(
+            read.is_ok(),
+            "a new-fork read must not be cancelled by the truncation: {read:?}"
+        );
+        assert_eq!(read.unwrap().as_ref(), b"fork");
+
+        let old = tokio::time::timeout(Duration::from_secs(10), old)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(old, Err(CoreError::SnapshotNotAvailable)),
+            "a request that predates the new head still cancels: {old:?}"
+        );
     }
 }

@@ -478,9 +478,9 @@ async fn an_append_and_a_truncate_reach_a_peer_in_one_frame_each() {
     h.send(SYNC, &sync(1, true, false, true));
     h.marker(1).await.expect("open");
 
-    // Messages up to the `sync` that announces `length`, and the frames they took.
-    async fn until_sync(h: &mut Remote, length: u64) -> (Vec<u64>, usize) {
-        let before = h.frames.load(Ordering::SeqCst);
+    // Messages up to the `sync` that announces `length`, and the frames they took, counted
+    // from a snapshot taken before the write that triggers them.
+    async fn until_sync(h: &mut Remote, before: usize, length: u64) -> (Vec<u64>, usize) {
         let mut kinds = vec![];
         loop {
             let (kind, data) = h.next().await.expect("open");
@@ -492,15 +492,17 @@ async fn an_append_and_a_truncate_reach_a_peer_in_one_frame_each() {
     }
     let before = h.frames.load(Ordering::SeqCst);
     w.append(&[b"1".as_slice()]).await.unwrap();
-    let (mut kinds, _) = until_sync(&mut h, 2).await;
+    let (mut kinds, _) = until_sync(&mut h, before, 2).await;
     // `onupgrade` then `onhave`: the range follows the sync.
     kinds.push(h.next().await.expect("open").0);
     assert_eq!(kinds, [SYNC, RANGE]);
     assert_eq!(h.frames.load(Ordering::SeqCst) - before, 1);
 
-    // `ontruncate`, `onhave(drop)`, `onupgrade`.
+    // `ontruncate`, `onhave(drop)`, `onupgrade`. Snapshot the counter before the truncate:
+    // the frame can be counted before `until_sync` reads the counter.
+    let before = h.frames.load(Ordering::SeqCst);
     w.truncate(1, None).await.unwrap();
-    let (kinds, frames) = until_sync(&mut h, 1).await;
+    let (kinds, frames) = until_sync(&mut h, before, 1).await;
     assert_eq!((kinds, frames), (vec![RANGE, SYNC], 1));
 }
 
