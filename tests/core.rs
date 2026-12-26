@@ -150,6 +150,198 @@ async fn a_pair_passed_to_a_stored_core_is_not_saved() {
 }
 
 #[tokio::test]
+async fn an_inconsistent_key_pair_is_rejected_without_writing() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path()).unwrap();
+    let signer = KeyPair::from_seed(&[40; 32]);
+    let other = KeyPair::from_seed(&[41; 32]);
+    let key = hypercore::crypto::manifest_hash(&hypercore::verifier::default_signer_manifest(
+        signer.public_key,
+    ));
+    let discovery_key = hypercore::crypto::discovery_key(&key);
+
+    // The declared public key and the seed disagree.
+    let wrong_public = KeyPair {
+        public_key: signer.public_key,
+        secret_key: other.secret_key,
+    };
+    assert!(
+        matches!(
+            Core::open(
+                &store,
+                CoreOptions {
+                    key_pair: Some(wrong_public),
+                    ..Default::default()
+                },
+            ),
+            Err(CoreError::BadArgument(_))
+        ),
+        "a pair whose public field disagrees with its seed is rejected"
+    );
+
+    // The secret key's public suffix and the seed disagree.
+    let mut secret = signer.secret_key;
+    secret[32..].copy_from_slice(&other.public_key);
+    let wrong_suffix = KeyPair {
+        public_key: signer.public_key,
+        secret_key: secret,
+    };
+    assert!(
+        matches!(
+            Core::open(
+                &store,
+                CoreOptions {
+                    key_pair: Some(wrong_suffix),
+                    ..Default::default()
+                },
+            ),
+            Err(CoreError::BadArgument(_))
+        ),
+        "a pair whose secret suffix disagrees with its seed is rejected"
+    );
+
+    // Neither rejected open wrote a core: the store is unchanged.
+    assert!(
+        store.resume_core(&discovery_key).unwrap().is_none(),
+        "a rejected open leaves the store untouched"
+    );
+}
+
+#[tokio::test]
+async fn a_closed_core_is_not_writable_and_cannot_truncate() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path()).unwrap();
+    let core = writer(&store, 50);
+    let head = core.append(&[b"a".as_slice(), b"b"]).await.unwrap();
+    assert_eq!(head.length, 2);
+    let key = *core.key();
+    core.close();
+
+    assert!(!core.writable(), "a closed core is not writable");
+    assert!(
+        matches!(core.truncate(1, None).await, Err(CoreError::Closed)),
+        "truncation on a closed core fails"
+    );
+    assert_eq!(core.length(), 2, "the failed truncation moved no length");
+
+    let again = reader(&store, &key);
+    assert_eq!(again.length(), 2, "the stored length did not move");
+}
+
+#[tokio::test]
+async fn a_passed_pair_overrides_the_stored_signer_only_while_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path()).unwrap();
+    let signer = KeyPair::from_seed(&[60; 32]);
+    let other = KeyPair::from_seed(&[61; 32]);
+    let core = writer(&store, 60);
+    let head = core.append(&[b"a".as_slice(), b"b"]).await.unwrap();
+    let key = *core.key();
+    core.close();
+
+    // A distinct, unauthorized pair passed to a stored core cannot sign: it
+    // must not fall back to the stored signer.
+    let override_core = Core::open(
+        &store,
+        CoreOptions {
+            key: Some(key),
+            key_pair: Some(other),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(
+        matches!(
+            override_core.append(&[b"c"]).await,
+            Err(CoreError::NotWritable)
+        ),
+        "the passed pair must not fall back to the stored signer"
+    );
+    assert!(
+        matches!(
+            override_core.truncate(1, None).await,
+            Err(CoreError::NotWritable)
+        ),
+        "the passed pair must not fall back to the stored signer"
+    );
+    assert_eq!(
+        override_core.length(),
+        2,
+        "the refused writes moved nothing"
+    );
+    let auth = store
+        .get_auth(override_core.discovery_key())
+        .unwrap()
+        .unwrap();
+    assert!(
+        auth.key_pair
+            .as_ref()
+            .is_some_and(|pair| pair.public_key == signer.public_key),
+        "the passed pair was not saved over the stored signer"
+    );
+    override_core.close();
+
+    // Reopening without the override keeps the original signer.
+    let reopened = reader(&store, &key);
+    assert!(
+        reopened.writable(),
+        "the stored signer survives the override"
+    );
+    assert_eq!(reopened.length(), 2);
+    let appended = reopened
+        .append(&[b"c"])
+        .await
+        .expect("the stored signer signs again");
+    assert_eq!(appended.length, head.length + 1);
+    assert_eq!(&reopened.get(2, now()).await.unwrap().unwrap()[..], b"c");
+}
+
+fn secret_is_shown(shown: &str, secret: &[u8; 64]) -> bool {
+    if shown.contains(&format!("{secret:?}")) {
+        return true;
+    }
+    let hex: String = secret.iter().map(|b| format!("{b:02x}")).collect();
+    shown.to_lowercase().contains(&hex)
+}
+
+#[test]
+fn key_pair_debug_never_prints_the_secret() {
+    let pair = KeyPair::from_seed(&[0x2b; 32]);
+    let shown = format!("{pair:?}");
+    assert!(
+        !secret_is_shown(&shown, &pair.secret_key),
+        "KeyPair Debug printed the secret key"
+    );
+}
+
+#[tokio::test]
+async fn a_rejected_pair_is_never_printed_by_any_error_path() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(dir.path()).unwrap();
+    let signer = KeyPair::from_seed(&[0x70; 32]);
+    let other = KeyPair::from_seed(&[0x71; 32]);
+    let bad = KeyPair {
+        public_key: signer.public_key,
+        secret_key: other.secret_key,
+    };
+    let err = match Core::open(
+        &store,
+        CoreOptions {
+            key_pair: Some(bad.clone()),
+            ..Default::default()
+        },
+    ) {
+        Err(err) => err,
+        Ok(_) => panic!("an inconsistent key pair must be rejected"),
+    };
+    let shown = format!("{err:?}");
+    assert!(
+        !secret_is_shown(&shown, &bad.secret_key),
+        "the error printed the secret key"
+    );
+}
+
+#[tokio::test]
 async fn learning_a_manifest_does_not_save_the_passed_pair() {
     let (da, db) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     let (sa, sb) = (

@@ -585,6 +585,11 @@ impl Core {
     /// on one key are two writers with separate locks and trees, and they corrupt the log.
     /// corestore-rs dedupes opens by discovery key, as npm corestore does.
     pub fn open(store: &Store, opts: CoreOptions) -> Result<Core> {
+        if let Some(kp) = &opts.key_pair
+            && !kp.is_consistent()
+        {
+            return Err(CoreError::BadArgument("inconsistent key pair".into()));
+        }
         let manifest = opts.manifest.clone().or_else(|| {
             opts.key_pair.as_ref().map(|kp| {
                 let mut manifest = verifier::default_signer_manifest(kp.public_key);
@@ -846,7 +851,8 @@ impl Core {
 
     pub fn writable(&self) -> bool {
         let st = self.state();
-        !self.inner.store.read_only()
+        !self.is_closed()
+            && !self.inner.store.read_only()
             && (st.key_pair.is_some() || st.header.secret_key.is_some())
             && st.verifier.is_some()
     }
@@ -1248,6 +1254,7 @@ impl Core {
     /// Truncates to `length`, moving to `fork` (default: current fork + 1).
     pub async fn truncate(&self, length: u64, fork: Option<u64>) -> Result<()> {
         let w = self.inner.write.clone().lock_owned().await;
+        self.ensure_open()?;
         let (batch, sb, old, stamp) = {
             let st = self.state();
             let kp = st.key_pair().ok_or(CoreError::NotWritable)?;
